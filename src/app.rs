@@ -2,6 +2,7 @@
 
 use crate::config::{self, parse_hotkey, Config, Dim};
 use crate::gdi::*;
+use crate::lang::{self, tr, trf};
 use crate::{export, log, overlay, pin, settings, superkey};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -33,6 +34,7 @@ pub fn config() -> Arc<Config> {
 }
 
 fn set_config(c: Config) {
+    lang::apply(c.language);
     if let Ok(mut slot) = CONFIG.write() {
         *slot = Some(Arc::new(c));
     }
@@ -73,7 +75,11 @@ pub fn suspend_hotkeys() {
 pub fn resume_hotkeys() {
     let failed = try_hotkeys(&config());
     if !failed.is_empty() {
-        let s = format!("热键 {} 无效或已被占用，可在托盘菜单的“设置”里更换。", failed.join("、"));
+        let s = trf!(
+            "热键 {} 无效或已被占用，可在托盘菜单的“设置”里更换。",
+            "Invalid or already in use: {}. You can change hotkeys under Settings in the tray menu.",
+            failed.join(tr("、", ", "))
+        );
         log::write(&s);
         notify("Sniparuste", &s);
     }
@@ -92,7 +98,7 @@ pub fn apply_config(c: Config) {
 }
 
 fn tip() -> String {
-    format!("Sniparuste  截图 {}", config().snip_hotkey)
+    trf!("Sniparuste  截图 {}", "Sniparuste  Snip: {}", config().snip_hotkey)
 }
 
 fn main_window() -> HWND {
@@ -131,8 +137,8 @@ pub fn notify(title: &str, body: &str) {
 
 pub fn save_done(r: Result<PathBuf, String>) {
     match r {
-        Ok(p) => notify("已保存", &p.display().to_string()),
-        Err(e) => notify("保存失败", &e),
+        Ok(p) => notify(tr("已保存", "Saved"), &p.display().to_string()),
+        Err(e) => notify(tr("保存失败", "Could not save"), &e),
     }
 }
 
@@ -212,10 +218,10 @@ fn pin_clipboard() {
         Some(img) => {
             let p = cursor();
             if pin::create(img, p.0, p.1).is_none() {
-                notify("贴图失败", "无法创建贴图窗口。");
+                notify(tr("贴图失败", "Could not pin"), tr("无法创建贴图窗口。", "The pin window could not be created."));
             }
         }
-        None => notify("没有可贴的图片", "剪贴板里没有图片。"),
+        None => notify(tr("没有可贴的图片", "Nothing to pin"), tr("剪贴板里没有图片。", "There is no image on the clipboard.")),
     }
 }
 
@@ -232,18 +238,18 @@ unsafe fn menu(hwnd: HWND) {
     let m = CreatePopupMenu();
     let c = config();
     for (id, s) in [
-        (1usize, format!("截图\t{}", c.snip_hotkey)),
-        (2, format!("贴出剪贴板图片\t{}", c.pin_hotkey)),
+        (1usize, trf!("截图\t{}", "Take screenshot\t{}", c.snip_hotkey)),
+        (2, trf!("贴出剪贴板图片\t{}", "Pin clipboard image\t{}", c.pin_hotkey)),
         (0, String::new()),
-        (3, "显示/隐藏全部贴图".into()),
-        (4, "关闭全部贴图".into()),
-        (9, "恢复刚关闭的贴图".into()),
+        (3, tr("显示/隐藏全部贴图", "Show/hide all pins").into()),
+        (4, tr("关闭全部贴图", "Close all pins").into()),
+        (9, tr("恢复刚关闭的贴图", "Restore last closed pin").into()),
         (0, String::new()),
-        (5, "打开保存目录".into()),
-        (6, "设置...".into()),
-        (7, "查看日志".into()),
+        (5, tr("打开保存目录", "Open save folder").into()),
+        (6, tr("设置...", "Settings...").into()),
+        (7, tr("查看日志", "View log").into()),
         (0, String::new()),
-        (8, "退出".into()),
+        (8, tr("退出", "Exit").into()),
     ] {
         AppendMenuW(m, if id == 0 { MF_SEPARATOR } else { MF_STRING }, id, wide(&s).as_ptr());
     }
@@ -283,7 +289,7 @@ unsafe fn command(hwnd: HWND, id: usize) {
         4 => pin::close_all(),
         9 => {
             if pin::restore().is_none() {
-                notify("没有可恢复的贴图", "最近没有关闭过贴图。");
+                notify(tr("没有可恢复的贴图", "Nothing to restore"), tr("最近没有关闭过贴图。", "No pins were closed recently."));
             }
         }
         5 => {

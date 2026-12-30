@@ -1,6 +1,7 @@
 //! Clipboard access and PNG saving.
 
 use crate::gdi::Dib;
+use crate::lang::tr;
 use crate::log;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -158,7 +159,7 @@ fn write_png(dir: &Path, px: &[u32], w: u32, h: u32) -> Result<PathBuf, String> 
             Err(e) => return Err(e.to_string()),
         }
     }
-    Err("no free file name".into())
+    Err(tr("找不到可用的文件名。", "No free file name was found.").into())
 }
 
 static PENDING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());

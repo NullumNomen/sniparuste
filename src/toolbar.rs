@@ -3,6 +3,7 @@
 use crate::annot::{ellipse, Mask};
 use crate::gdi::*;
 use crate::geom::R;
+use crate::lang::tr;
 
 pub const ACCENT: u32 = 0x1F8BFF;
 pub const PANEL: u32 = 0x22262B;
@@ -46,26 +47,26 @@ pub enum Btn {
 impl Btn {
     pub fn hint(self) -> &'static str {
         match self {
-            Btn::Tool(Tool::Shape) => "形状  1",
-            Btn::Tool(Tool::Arrow) => "箭头  2",
-            Btn::Tool(Tool::Pen) => "画笔  3",
-            Btn::Tool(Tool::Mosaic) => "马赛克  4",
-            Btn::Tool(Tool::Text) => "文字  5",
-            Btn::Tool(Tool::Number) => "序号  6",
-            Btn::Undo => "撤销  Ctrl+Z",
-            Btn::Redo => "重做  Ctrl+Y",
-            Btn::Act(Action::Cancel) => "取消  Esc",
-            Btn::Act(Action::Save) => "保存  S",
-            Btn::Act(Action::Pin) => "贴图  T",
-            Btn::Act(Action::Copy) => "复制  Enter",
-            Btn::Ellipse(false) => "矩形",
-            Btn::Ellipse(true) => "椭圆",
-            Btn::Brush(true) => "涂抹",
-            Btn::Brush(false) => "框选",
-            Btn::Size(0) => "小",
-            Btn::Size(1) => "中",
-            Btn::Size(_) => "大",
-            Btn::Color(_) => "颜色",
+            Btn::Tool(Tool::Shape) => tr("形状  1", "Shape  1"),
+            Btn::Tool(Tool::Arrow) => tr("箭头  2", "Arrow  2"),
+            Btn::Tool(Tool::Pen) => tr("画笔  3", "Pen  3"),
+            Btn::Tool(Tool::Mosaic) => tr("马赛克  4", "Mosaic  4"),
+            Btn::Tool(Tool::Text) => tr("文字  5", "Text  5"),
+            Btn::Tool(Tool::Number) => tr("序号  6", "Number  6"),
+            Btn::Undo => tr("撤销  Ctrl+Z", "Undo  Ctrl+Z"),
+            Btn::Redo => tr("重做  Ctrl+Y", "Redo  Ctrl+Y"),
+            Btn::Act(Action::Cancel) => tr("取消  Esc", "Cancel  Esc"),
+            Btn::Act(Action::Save) => tr("保存  S", "Save  S"),
+            Btn::Act(Action::Pin) => tr("贴图  T", "Pin  T"),
+            Btn::Act(Action::Copy) => tr("复制  Enter", "Copy  Enter"),
+            Btn::Ellipse(false) => tr("矩形", "Rectangle"),
+            Btn::Ellipse(true) => tr("椭圆", "Ellipse"),
+            Btn::Brush(true) => tr("涂抹", "Brush"),
+            Btn::Brush(false) => tr("框选", "Area"),
+            Btn::Size(0) => tr("小", "Small"),
+            Btn::Size(1) => tr("中", "Medium"),
+            Btn::Size(_) => tr("大", "Large"),
+            Btn::Color(_) => tr("颜色", "Color"),
         }
     }
 }

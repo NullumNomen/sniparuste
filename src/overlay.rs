@@ -7,6 +7,7 @@
 use crate::gdi::*;
 use crate::annot::{mix, Kind, Shape};
 use crate::geom::*;
+use crate::lang::tr;
 use crate::toolbar::{self, Action, Btn, Layout, State, Style, Tool, ACCENT, INK, PANEL, TOOLS};
 use crate::snap::{self, Edges};
 use crate::{app, export, log, pin};
@@ -271,7 +272,7 @@ impl Overlay {
         let pos = format!("{}, {}", cx + self.origin.0, cy + self.origin.1);
         text(dc, &self.font, &R::new(1, top, 1 + mw, mid), &pos, INK);
         let color = self.shot.get(cx, cy).unwrap_or(0);
-        text(dc, &self.font, &R::new(1, mid, 1 + mw, self.mag.h - 1), &format!("#{color:06X}  按 C 复制"), INK);
+        text(dc, &self.font, &R::new(1, mid, 1 + mw, self.mag.h - 1), &format!("#{color:06X}  {}", tr("按 C 复制", "C: copy")), INK);
     }
 
     /// Applies a new selection/mode, redraws widgets and invalidates changes.
@@ -612,9 +613,9 @@ impl Overlay {
         }
         let size = (self.style.size + steps).clamp(1, toolbar::MAX_SIZE);
         let name = match tool {
-            Tool::Text => "字号",
-            Tool::Number | Tool::Mosaic => "大小",
-            _ => "粗细",
+            Tool::Text => tr("字号", "Font size"),
+            Tool::Number | Tool::Mosaic => tr("大小", "Size"),
+            _ => tr("粗细", "Thickness"),
         };
         self.note = Some(format!("{name}  {size}"));
         self.set_style(Style { size, ..self.style });
@@ -817,7 +818,7 @@ pub fn start(dim: bool, snap: bool, quick: Option<(i32, i32)>) {
     let t = Instant::now();
     let Some((shot, v)) = capture() else {
         log::write("capture failed");
-        app::notify("截图失败", "无法读取屏幕，可能是会话已断开或锁定。");
+        app::notify(tr("截图失败", "Could not take screenshot"), tr("无法读取屏幕，可能是会话已断开或锁定。", "The screen could not be read. The session may be locked or disconnected."));
         return;
     };
     let captured = t.elapsed();
@@ -825,7 +826,7 @@ pub fn start(dim: bool, snap: bool, quick: Option<(i32, i32)>) {
     let windows = if snap || quick.is_some() { Some(snap::windows()) } else { None };
     let Some(mut o) = Overlay::new(shot, (v.l, v.t), dim, &monitors(), cur, scale_at(cur)) else {
         log::write("overlay: out of memory");
-        app::notify("截图失败", "内存不足。");
+        app::notify(tr("截图失败", "Could not take screenshot"), tr("内存不足。", "Out of memory."));
         return;
     };
     if let Some(w) = windows {
@@ -934,7 +935,7 @@ unsafe fn finish(hwnd: HWND, action: Action) {
     if action != Action::Cancel {
         let Some(Some((r, o))) = with(hwnd, |o| o.scene.sel.map(|s| (s, o.origin))) else { return };
         let Some(Some(img)) = with(hwnd, |o| o.work.as_ref().unwrap_or(&o.shot).crop(&r)) else {
-            app::notify("操作失败", "内存不足。");
+            app::notify(tr("操作失败", "Something went wrong"), tr("内存不足。", "Out of memory."));
             return;
         };
         match action {
@@ -948,12 +949,12 @@ unsafe fn finish(hwnd: HWND, action: Action) {
                     t.elapsed().as_secs_f64() * 1e3
                 ));
                 if !ok {
-                    app::notify("贴图失败", "无法创建贴图窗口。");
+                    app::notify(tr("贴图失败", "Could not pin"), tr("无法创建贴图窗口。", "The pin window could not be created."));
                 }
             }
             Action::Copy => {
                 if !export::copy_image(hwnd, &img) {
-                    app::notify("复制失败", "剪贴板正被其他程序占用，请重试。");
+                    app::notify(tr("复制失败", "Could not copy"), tr("剪贴板正被其他程序占用，请重试。", "Another program is using the clipboard. Please try again."));
                     return;
                 }
             }

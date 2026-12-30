@@ -38,10 +38,8 @@ Sniparuste talks to Win32 and GDI directly and repaints only the pixels that cha
 - ✏️ **Annotate** – shapes, arrows, pen, mosaic, text and numbered markers, with undo and redo.
 - 🎨 **Pick colors** – a magnifier shows the pixel under the cursor; press <kbd>C</kbd> to copy its hex code.
 - ↩️ **Restore** – closed a pin by mistake? Bring it back from the tray menu.
+- 🌐 **Two languages** – English and Simplified Chinese. Follows Windows, or choose one in Settings.
 - 📦 **Portable** – one file, no installer, no runtime to install.
-
-> [!NOTE]
-> The user interface is currently in Simplified Chinese.
 
 ## Install
 
@@ -53,7 +51,7 @@ Each release includes a SHA-256 checksum for verification.
 
 ## Shortcuts
 
-Both global hotkeys can be changed in **Settings** (设置) from the tray menu. Function keys, `PgUp`, `PgDn`, `Home`, `End`, `Insert`, `Pause` and `PrtSc` also work on their own, without Ctrl or Alt.
+Both global hotkeys can be changed in **Settings** (**设置** in Chinese) from the tray menu. Function keys, `PgUp`, `PgDn`, `Home`, `End`, `Insert`, `Pause` and `PrtSc` also work on their own, without Ctrl or Alt.
 
 | Global | |
 | :-- | :-- |
@@ -126,7 +124,7 @@ Sniparuste makes no network connections.
 ## Roadmap
 
 - [ ] macOS version
-- [ ] English user interface
+- [x] English user interface
 - [ ] Annotating pinned images
 
 ---

@@ -8,6 +8,7 @@ mod export;
 mod fx;
 mod gdi;
 mod geom;
+mod lang;
 mod log;
 mod overlay;
 mod pin;
@@ -27,6 +28,8 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     log::init();
+    // For messages shown before the configuration has been read.
+    lang::apply(lang::Language::Auto);
     overlay::register();
     pin::register();
     settings::register();
