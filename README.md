@@ -181,7 +181,7 @@ and <kbd>Esc</kbd>, and follows the mouse only while that modifier is held. Noth
 
 ## Roadmap
 
-- [ ] macOS version
+- macOS: developed separately in [sniparuste-macos](https://github.com/NullumNomen/sniparuste-macos)
 - [x] English user interface
 
 ---
