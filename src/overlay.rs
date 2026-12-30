@@ -116,7 +116,7 @@ impl Overlay {
     pub fn new(shot: Dib, origin: (i32, i32), dim: bool, mons: &[R], cur: (i32, i32), scale: f32) -> Option<Overlay> {
         let px = |v: f32| (v * scale).round() as i32;
         let cell = px(8.0);
-        let layout = toolbar::layout(None, scale, plugin::all().len());
+        let layout = toolbar::layout(None, scale, plugin::active().len());
         let style = STYLE.get();
         let state = State { tool: None, style, can_undo: false, can_redo: false };
         Some(Overlay {
@@ -433,7 +433,7 @@ impl Overlay {
 
     /// Redraws the toolbar after a tool, style or history change.
     fn refresh_bar(&mut self) {
-        self.layout = toolbar::layout(self.tool, self.scale, plugin::all().len());
+        self.layout = toolbar::layout(self.tool, self.scale, plugin::active().len());
         let state = State {
             tool: self.tool,
             style: self.style,

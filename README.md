@@ -125,7 +125,7 @@ button to the snipping toolbar and an entry to the menu of pins.
 More may follow in [sniparuste-plugins](https://github.com/NullumNomen/sniparuste-plugins).
 
 Unpack a plugin next to `sniparuste.exe`, so that you get `plugins\<name>\plugin.toml`, and
-restart Sniparuste.
+restart Sniparuste. Turn plugins on and off, or remove them, under **Settings › Manage plugins**.
 
 <details>
 <summary><b>Writing your own</b></summary>
@@ -137,11 +137,16 @@ api = 1
 name = "My plugin"
 name_zh = "我的插件"   # optional
 run = "my-plugin.exe"  # .exe, .cmd or .bat in the same folder
+category = "ocr"       # ocr, translate, upload or other; optional
+os = "windows"         # windows, macos, or "windows, macos"; optional
 timeout = 30           # seconds, optional
 ```
 
+The list of plugins is grouped by category. A plugin made only for another system is shown
+there but cannot be turned on.
+
 The program reads a PNG from standard input and writes UTF-8 text to standard output. Exit
-code 0 copies the text; after any other code it is shown as an error. Up to four plugins are loaded.
+code 0 copies the text; after any other code it is shown as an error. Up to eight plugins are loaded.
 
 Plugins are ordinary programs, so install only those you trust. They get no administrator
 rights, even if Sniparuste runs as administrator.

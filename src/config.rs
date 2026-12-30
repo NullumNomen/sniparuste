@@ -55,6 +55,8 @@ pub struct Config {
     pub restore_pins: bool,
     /// Ask for administrator rights on every start.
     pub admin: bool,
+    /// Folder names of the plugins that are turned off.
+    pub plugins_off: Vec<String>,
     pub language: Language,
 }
 
@@ -71,6 +73,7 @@ impl Default for Config {
             pin_shadow: true,
             restore_pins: true,
             admin: false,
+            plugins_off: Vec::new(),
             language: Language::Auto,
         }
     }
@@ -91,6 +94,9 @@ fn parse(text: &str) -> Result<Config, kv::Error> {
         s.plain("pin_shadow", &mut c.pin_shadow)?;
         s.plain("restore_pins", &mut c.restore_pins)?;
         s.plain("admin", &mut c.admin)?;
+        let mut off = String::new();
+        s.string("plugins_off", &mut off)?;
+        c.plugins_off = off.split('|').filter(|p| !p.is_empty()).map(String::from).collect();
         s.choice("language", &Language::ALL.map(|l| (l.0, l.1)), &mut c.language)?;
     }
     Ok(c)
@@ -137,6 +143,9 @@ restore_pins = {}
 # 以管理员身份运行
 admin = {}
 
+# 已关闭的插件（文件夹名，用 | 分隔）
+plugins_off = {}
+
 # 界面语言：auto（跟随 Windows）/ zh / en
 language = "{language}"
 "#,
@@ -147,7 +156,8 @@ language = "{language}"
         c.pin_border,
         c.pin_shadow,
         c.restore_pins,
-        c.admin
+        c.admin,
+        q(&c.plugins_off.join("|")) // not allowed in file names
     )
 }
 
@@ -335,6 +345,7 @@ mod tests {
             pin_shadow: false,
             restore_pins: false,
             admin: true,
+            plugins_off: vec!["ocr-windows".into(), "a, b's 插件".into()],
             language: Language::En,
             ..Config::default()
         };

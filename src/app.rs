@@ -3,7 +3,7 @@
 use crate::config::{self, parse_hotkey, Config, Dim};
 use crate::gdi::*;
 use crate::lang::{self, tr, trf};
-use crate::{export, log, overlay, pin, plugin, session, settings, superkey};
+use crate::{export, log, overlay, pin, plugin, plugin_list, session, settings, superkey};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
@@ -33,7 +33,7 @@ pub fn config() -> Arc<Config> {
     c.unwrap_or_default()
 }
 
-fn set_config(c: Config) {
+pub fn set_config(c: Config) {
     lang::apply(c.language);
     if let Ok(mut slot) = CONFIG.write() {
         *slot = Some(Arc::new(c));
@@ -233,7 +233,7 @@ fn pin_clipboard() {
     }
 }
 
-unsafe fn shell_open(p: &Path) {
+pub unsafe fn shell_open(p: &Path) {
     let file = wide(&p.display().to_string());
     ShellExecuteW(null_mut(), wide("open").as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL);
 }
@@ -417,12 +417,12 @@ pub fn run() {
         resume_hotkeys();
         superkey::apply(hwnd, config().super_key.bit());
         session::start(hwnd, config().restore_pins);
-        std::thread::spawn(plugin::all); // so the first screenshot need not wait for it
+        std::thread::spawn(plugin::installed); // so the first screenshot need not wait for it
         log::write(&format!("started, desktop {:?}", virtual_screen()));
 
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
-            if !settings::dialog_message(&m) {
+            if !plugin_list::dialog_message(&m) && !settings::dialog_message(&m) {
                 TranslateMessage(&m);
                 DispatchMessageW(&m);
             }

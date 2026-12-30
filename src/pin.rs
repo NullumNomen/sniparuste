@@ -569,7 +569,7 @@ unsafe fn build_menu(hwnd: HWND) -> Option<HMENU> {
     item(m, COPY, tr("复制\tCtrl+C", "Copy\tCtrl+C"), 0);
     item(m, SAVE, tr("保存\tCtrl+S", "Save\tCtrl+S"), 0);
     item(m, SAVE_AS, tr("另存为...\tCtrl+Shift+S", "Save as...\tCtrl+Shift+S"), 0);
-    for (i, p) in plugin::all().iter().enumerate() {
+    for (i, p) in plugin::active().iter().enumerate() {
         item(m, PLUGIN + i, p.label(), 0);
     }
     AppendMenuW(m, MF_SEPARATOR, 0, null());

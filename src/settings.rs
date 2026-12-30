@@ -3,7 +3,7 @@
 use crate::config::{hotkey_name, works_alone, Config, Dim, Super};
 use crate::gdi::*;
 use crate::lang::{tr, trf, Language};
-use crate::{admin, app, autostart, log};
+use crate::{admin, app, autostart, log, plugin, plugin_list};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -31,10 +31,13 @@ const AUTOSTART: i32 = 20;
 const RESTORE: i32 = 21;
 const ADMIN: i32 = 22;
 const LANGUAGE: i32 = 19;
+const PLUGINS: i32 = 23;
 /// The remark beside a hotkey field has the id of the field plus this.
 const REMARK: i32 = 100;
 /// A key press caught by the hook: wparam is the modifiers << 16 | key.
 const WM_CAUGHT: u32 = WM_APP + 2;
+/// The plugin window was closed.
+pub const WM_PLUGINS: u32 = WM_APP + 3;
 
 thread_local! {
     static OPEN: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -90,7 +93,7 @@ pub fn open() -> HWND {
         let scale = scale_at(at);
         let px = |v: i32| (v as f32 * scale).round() as i32;
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let mut r = RECT { left: 0, top: 0, right: px(440), bottom: px(530) };
+        let mut r = RECT { left: 0, top: 0, right: px(440), bottom: px(566) };
         AdjustWindowRectEx(&mut r, style, 0, 0);
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -187,13 +190,23 @@ pub fn open() -> HWND {
                 SendMessageW(b, CB_SETCURSEL, i, 0);
             }
         }
-        add("BUTTON", tr("保存", "Save"), WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, 240, 482, 86, 30);
-        add("BUTTON", tr("取消", "Cancel"), push, IDCANCEL, 334, 482, 86, 30);
+        add("STATIC", tr("插件", "Plugins"), SS_CENTERIMAGE, 0, 20, 456, 80, 26);
+        add("BUTTON", tr("管理插件...", "Manage plugins..."), push, PLUGINS, 104, 456, 150, 26);
+        add("STATIC", &plugin_count(), SS_CENTERIMAGE, PLUGINS + REMARK, 264, 456, 170, 26);
+        add("BUTTON", tr("保存", "Save"), WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, 240, 518, 86, 30);
+        add("BUTTON", tr("取消", "Cancel"), push, IDCANCEL, 334, 518, 86, 30);
         FONT.set(Some(font));
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         SetFocus(GetDlgItem(hwnd, IDOK));
         hwnd
+    }
+}
+
+fn plugin_count() -> String {
+    match plugin::installed().len() {
+        0 => tr("未安装", "None installed").into(),
+        n => trf!("已启用 {} / {}", "{} of {} turned on", plugin::active().len(), n),
     }
 }
 
@@ -229,6 +242,7 @@ unsafe fn save(hwnd: HWND) {
         pin_shadow: on(SHADOW),
         restore_pins: on(RESTORE),
         admin: on(ADMIN),
+        plugins_off: app::config().plugins_off.clone(),
         language: Language::ALL
             .get(SendMessageW(GetDlgItem(hwnd, LANGUAGE), CB_GETCURSEL, 0, 0) as usize)
             .map_or(Language::Auto, |l| l.0),
@@ -406,8 +420,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 DestroyWindow(hwnd);
             }
             BROWSE => browse(hwnd),
+            PLUGINS => plugin_list::open(hwnd),
             _ => {}
         },
+        WM_PLUGINS => {
+            SetWindowTextW(GetDlgItem(hwnd, PLUGINS + REMARK), wide(&plugin_count()).as_ptr());
+        }
         // Plain window background behind labels and check boxes.
         WM_CTLCOLORSTATIC => {
             SetBkColor(wp as HDC, GetSysColor(COLOR_WINDOW));

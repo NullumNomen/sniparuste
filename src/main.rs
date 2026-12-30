@@ -16,6 +16,7 @@ mod log;
 mod overlay;
 mod pin;
 mod plugin;
+mod plugin_list;
 mod selftest;
 mod session;
 mod settings;
@@ -38,6 +39,7 @@ fn main() {
     overlay::register();
     pin::register();
     settings::register();
+    plugin_list::register();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--selftest") {

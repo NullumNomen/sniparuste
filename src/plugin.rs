@@ -7,6 +7,8 @@
 //! name = "Recognize text"
 //! name_zh = "识别文字"     # optional
 //! run = "ocr.exe"          # a file in this folder: .exe, .cmd or .bat
+//! category = "ocr"         # ocr, translate, upload or other; optional
+//! os = "windows"           # windows, macos or both with a comma; optional
 //! timeout = 30             # seconds, optional
 //! ```
 //!
@@ -23,24 +25,58 @@ use std::io::{Read, Write};
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::{Mutex, OnceLock};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 /// A plugin has finished; its result waits in DONE.
 pub const WM_DONE: u32 = WM_APP + 7;
 /// Keeps the toolbar and the menu short.
-const MAX_PLUGINS: usize = 4;
+const MAX_PLUGINS: usize = 8;
 /// More text than anyone wants on the clipboard.
 const MAX_OUTPUT: u64 = 4 << 20;
 
-#[derive(Debug)]
+/// What a plugin is for, in the order of the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Category {
+    Ocr,
+    Translate,
+    Upload,
+    Other,
+}
+
+impl Category {
+    const ALL: [(Category, &str); 4] =
+        [(Category::Ocr, "ocr"), (Category::Translate, "translate"), (Category::Upload, "upload"), (Category::Other, "other")];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Ocr => tr("文字识别", "Text recognition"),
+            Category::Translate => tr("翻译", "Translation"),
+            Category::Upload => tr("上传", "Upload"),
+            Category::Other => tr("其他", "Other"),
+        }
+    }
+}
+
+/// Systems as written in the file and as shown.
+const SYSTEMS: [(&str, &str); 2] = [("windows", "Windows"), ("macos", "macOS")];
+
+#[derive(Debug, PartialEq)]
 pub struct Plugin {
+    pub category: Category,
+    /// Empty if the file names none.
+    systems: Vec<&'static str>,
+    /// The name of its folder.
+    pub id: String,
     name: String,
     name_zh: String,
     exe: PathBuf,
@@ -51,17 +87,96 @@ impl Plugin {
     pub fn label(&'static self) -> &'static str {
         tr(&self.name_zh, &self.name)
     }
+
+    pub fn is_on(&self) -> bool {
+        self.fits() && !app::config().plugins_off.contains(&self.id)
+    }
+
+    /// Whether it is made for this system.
+    pub fn fits(&self) -> bool {
+        self.systems.is_empty() || self.systems.contains(&"Windows")
+    }
+
+    /// The systems it is made for, as text; empty if unknown.
+    pub fn systems(&self) -> String {
+        self.systems.join(", ")
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.exe.parent().unwrap_or(&self.exe)
+    }
 }
 
-static ALL: OnceLock<Vec<Plugin>> = OnceLock::new();
+static ALL: Mutex<Option<&'static [Plugin]>> = Mutex::new(None);
 static DONE: Mutex<Vec<(&'static Plugin, Result<String, String>)>> = Mutex::new(Vec::new());
 
-/// The installed plugins, read once per run.
-pub fn all() -> &'static [Plugin] {
-    ALL.get_or_init(|| {
-        let dir = std::env::current_exe().unwrap_or_default().with_file_name("plugins");
-        find(&dir)
-    })
+pub fn dir() -> PathBuf {
+    std::env::current_exe().unwrap_or_default().with_file_name("plugins")
+}
+
+/// The installed plugins, whether on or off.
+pub fn installed() -> &'static [Plugin] {
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    // Texts and running jobs refer to plugins, so they are never freed. The list
+    // changes only when the user adds or removes one.
+    all.get_or_insert_with(|| find(&dir()).leak())
+}
+
+/// Reads the folder again; true if something has changed.
+pub fn rescan() -> bool {
+    let old = installed();
+    let new = find(&dir());
+    let changed = new != old;
+    if changed {
+        *ALL.lock().unwrap_or_else(|e| e.into_inner()) = Some(new.leak());
+    }
+    changed
+}
+
+/// The plugins that are turned on.
+pub fn active() -> Vec<&'static Plugin> {
+    installed().iter().filter(|p| p.is_on()).collect()
+}
+
+/// Moves the folder of the plugin to the Recycle Bin, all of it or nothing.
+/// `done` runs on another thread once that is over.
+pub fn remove(p: &'static Plugin, done: impl FnOnce(bool) + Send + 'static) {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        unsafe {
+            CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        }
+        let _ = tx.send(recycle(p));
+    });
+    std::thread::spawn(move || {
+        let ok = loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(ok) => break ok,
+                Err(RecvTimeoutError::Disconnected) => break false,
+                // On some systems the shell does the work but returns a minute later. The
+                // folder moves as a whole, so when it is gone all is done.
+                Err(RecvTimeoutError::Timeout) if !p.dir().exists() => {
+                    break rx.recv_timeout(Duration::from_millis(500)).unwrap_or(true);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        };
+        log::write(&format!("plugin {} removed: {ok}", p.id));
+        rescan();
+        done(ok);
+    });
+}
+
+fn recycle(p: &Plugin) -> bool {
+    let mut from = wide(&p.dir().display().to_string());
+    from.push(0); // the end of a list of names
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.as_ptr();
+    // Windows still asks where there is no Recycle Bin.
+    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT | FOF_NOERRORUI) as u16;
+    let code = unsafe { SHFileOperationW(&mut op) };
+    code == 0 && op.fAnyOperationsAborted == 0
 }
 
 fn find(dir: &Path) -> Vec<Plugin> {
@@ -71,13 +186,11 @@ fn find(dir: &Path) -> Vec<Plugin> {
     for d in dirs.iter().filter(|d| d.join("plugin.toml").is_file()) {
         match read(d) {
             Ok(_) if found.len() == MAX_PLUGINS => log::write(&format!("plugin {}: too many", d.display())),
-            Ok(p) => {
-                log::write(&format!("plugin {}: {}", d.display(), p.name));
-                found.push(p);
-            }
+            Ok(p) => found.push(p),
             Err(e) => log::write(&format!("plugin {} ignored: {e}", d.display())),
         }
     }
+    found.sort_by(|a: &Plugin, b| (a.category, &a.id).cmp(&(b.category, &b.id)));
     found
 }
 
@@ -92,6 +205,16 @@ fn read(dir: &Path) -> Result<Plugin, String> {
     s.string("run", &mut run)?;
     let mut name_zh = name.clone();
     s.string("name_zh", &mut name_zh)?;
+    let (mut category, mut os) = (String::new(), String::new());
+    s.string("category", &mut category)?;
+    s.string("os", &mut os)?;
+    // Categories may be added later, so an unknown one is no mistake.
+    let category = Category::ALL.iter().find(|c| c.1 == category).map_or(Category::Other, |c| c.0);
+    let mut systems = Vec::new();
+    for o in os.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+        systems.push(SYSTEMS.iter().find(|s| s.0 == o).ok_or_else(|| format!("os = {os}"))?.1);
+    }
+    let fits = systems.is_empty() || systems.contains(&"Windows");
     if api != 1 {
         return Err(format!("api = {api}, expected 1"));
     }
@@ -99,21 +222,23 @@ fn read(dir: &Path) -> Result<Plugin, String> {
         return Err("no name".into());
     }
     let lower = run.to_lowercase();
+    let runs_here = [".exe", ".cmd", ".bat"].iter().any(|e| lower.ends_with(e));
     // Only a plain file name, so a plugin cannot point outside its folder.
     let plain = !run.contains(['\\', '/', ':', '"', '%']);
-    if !plain || ![".exe", ".cmd", ".bat"].iter().any(|e| lower.ends_with(e)) {
+    if !plain || run.is_empty() || fits && !runs_here {
         return Err(format!("run = {run}"));
     }
     let exe = dir.join(run);
-    if !exe.is_file() {
+    if fits && !exe.is_file() {
         return Err(format!("{} is missing", exe.display()));
     }
-    Ok(Plugin { name, name_zh, exe, timeout: Duration::from_secs(timeout.clamp(1, 600)) })
+    let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    Ok(Plugin { category, systems, id, name, name_zh, exe, timeout: Duration::from_secs(timeout.clamp(1, 600)) })
 }
 
 /// Hands the picture to plugin `index` and returns at once.
 pub fn run(index: usize, img: &Dib) {
-    let Some(p) = all().get(index) else { return };
+    let Some(&p) = active().get(index) else { return };
     let (px, w, h) = (img.pixels().to_vec(), img.w as u32, img.h as u32);
     std::thread::spawn(move || {
         let t = Instant::now();
@@ -357,7 +482,11 @@ mod tests {
         };
         add("1", "api = 1\nname = \"One\"\nname_zh = \"一\"\nrun = \"a.exe\"\ntimeout = 5");
         add("2", "api = 1\nname = \"Two\"\nrun = \"A.EXE\"");
+        add("0", "api = 1\nname = \"Mac\"\nrun = \"tool\"\nos = \"macos\"\ncategory = \"new\"");
+        add("3", "api = 1\nname = \"Three\"\nrun = \"a.exe\"\nos = \"macos, windows\"\ncategory = \"ocr\"");
         for (i, bad) in [
+            "api = 1\nname = \"x\"\nrun = \"a.exe\"\nos = \"amiga\"",
+            "api = 1\nname = \"x\"\nrun = \"tool\"\nos = \"windows\"",
             "api = 2\nname = \"x\"\nrun = \"a.exe\"",
             "api = 1\nrun = \"a.exe\"",
             "api = 1\nname = \"x\"\nrun = '..\\1\\a.exe'",
@@ -371,8 +500,11 @@ mod tests {
             add(&format!("bad{i}"), bad);
         }
         let all = find(&t.0);
-        let names: Vec<_> = all.iter().map(|p| (p.name.as_str(), p.name_zh.as_str(), p.timeout.as_secs())).collect();
-        assert_eq!(names, [("One", "一", 5), ("Two", "Two", 30)]);
+        let names: Vec<_> = all.iter().map(|p| (p.id.as_str(), p.name.as_str(), p.name_zh.as_str(), p.timeout.as_secs())).collect();
+        assert_eq!(names, [("3", "Three", "Three", 30), ("0", "Mac", "Mac", 30), ("1", "One", "一", 5), ("2", "Two", "Two", 30)]);
+        assert_eq!(all[0].systems(), "macOS, Windows");
+        assert_eq!(all.iter().map(|p| p.fits()).collect::<Vec<_>>(), [true, false, true, true]);
+        assert!(all[0].category == Category::Ocr && all[1..].iter().all(|p| p.category == Category::Other));
         assert!(find(&t.0.join("none")).is_empty());
     }
 }

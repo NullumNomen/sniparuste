@@ -62,7 +62,7 @@ impl Btn {
             Btn::Act(Action::Save) => tr("保存  S", "Save  S"),
             Btn::Act(Action::Pin) => tr("贴图  T", "Pin  T"),
             Btn::Act(Action::Copy) => tr("复制  Enter", "Copy  Enter"),
-            Btn::Act(Action::Run(i)) => plugin::all().get(i).map_or("", |p| p.label()),
+            Btn::Act(Action::Run(i)) => plugin::active().get(i).map_or("", |p| p.label()),
             Btn::Ellipse(false) => tr("矩形", "Rectangle"),
             Btn::Ellipse(true) => tr("椭圆", "Ellipse"),
             Btn::Brush(true) => tr("涂抹", "Brush"),
