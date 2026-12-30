@@ -1,0 +1,1204 @@
+//! The full-screen selection window.
+//!
+//! Everything is painted front to back, excluding each finished part from the
+//! clip region. No pixel is drawn twice, so there is no flicker and no need for
+//! a back buffer; only regions that really changed are invalidated.
+
+use crate::gdi::*;
+use crate::annot::{mix, Kind, Shape};
+use crate::geom::*;
+use crate::toolbar::{self, Action, Btn, Layout, State, Style, Tool, ACCENT, INK, PANEL, TOOLS};
+use crate::{app, export, log, pin};
+use std::cell::Cell;
+use std::ptr::{null, null_mut};
+use std::time::Instant;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::Ime::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const COLS: i32 = 17;
+const ROWS: i32 = 11;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Idle,
+    /// Button is down, but the mouse has not moved far enough to be a drag.
+    Pressed((i32, i32)),
+    Dragging((i32, i32)),
+    Selected,
+    Moving((i32, i32), R),
+    Resizing(u8, R),
+    Drawing,
+}
+
+/// What is on screen, used to work out what must be repainted.
+#[derive(Clone, Copy, Default)]
+struct Scene {
+    sel: Option<R>,
+    handles: bool,
+    mag: Option<R>,
+    bar: Option<R>,
+    label: Option<R>,
+    tip: Option<R>,
+}
+
+pub struct Overlay {
+    hwnd: HWND,
+    origin: (i32, i32),
+    shot: Dib,
+    dim: Option<Dib>,
+    monitors: Vec<R>,
+    scale: f32,
+    font: Font,
+    mode: Mode,
+    cursor: (i32, i32),
+    scene: Scene,
+    mag: Dib,
+    bar: Dib,
+    layout: Layout,
+    hover: Option<Btn>,
+    tip: Dib,
+    tool: Option<Tool>,
+    style: Style,
+    /// Screenshot with the annotations drawn in; made when first needed.
+    work: Option<Dib>,
+    shapes: Vec<Shape>,
+    undone: Vec<Shape>,
+    live: Option<Shape>,
+    /// Shown beside the cursor until the mouse moves on.
+    note: Option<String>,
+    /// Wheel travel not yet turned into a step.
+    wheel: i32,
+    /// First half of a character typed as a UTF-16 surrogate pair.
+    surrogate: Option<u16>,
+    label: Dib,
+    /// Scratch bitmap for blending one round handle.
+    knob: Dib,
+    paints: u32,
+    paint_total: f64,
+    paint_max: f64,
+}
+
+thread_local! {
+    static CURRENT: Cell<HWND> = const { Cell::new(null_mut()) };
+    /// Color and size carry over to the next screenshot.
+    static STYLE: Cell<Style> = const { Cell::new(Style { color: toolbar::COLORS[0], size: toolbar::PRESETS[1], ellipse: false, brush: true }) };
+    static IME_ON: Cell<bool> = const { Cell::new(false) };
+}
+
+impl Overlay {
+    pub fn new(shot: Dib, origin: (i32, i32), dim: bool, mons: &[R], cur: (i32, i32), scale: f32) -> Option<Overlay> {
+        let px = |v: f32| (v * scale).round() as i32;
+        let cell = px(8.0);
+        let layout = toolbar::layout(None, scale);
+        let style = STYLE.get();
+        let state = State { tool: None, style, can_undo: false, can_redo: false };
+        Some(Overlay {
+            hwnd: null_mut(),
+            origin,
+            dim: if dim { Some(shot.dimmed()?) } else { None },
+            monitors: mons.iter().map(|m| m.offset(-origin.0, -origin.1)).collect(),
+            scale,
+            font: Font::new(px(13.0)),
+            mode: Mode::Idle,
+            cursor: (cur.0 - origin.0, cur.1 - origin.1),
+            scene: Scene::default(),
+            mag: Dib::new(COLS * cell + 2, ROWS * cell + 2 + px(44.0))?,
+            bar: toolbar::draw(&layout, &state, scale)?,
+            layout,
+            hover: None,
+            tip: Dib::new(px(116.0), px(26.0))?,
+            tool: None,
+            style,
+            work: None,
+            shapes: Vec::new(),
+            undone: Vec::new(),
+            live: None,
+            note: None,
+            wheel: 0,
+            surrogate: None,
+            label: Dib::new(px(110.0), px(24.0))?,
+            knob: Dib::new(2 * (px(5.0) + 1), 2 * (px(5.0) + 1))?,
+            shot,
+            paints: 0,
+            paint_total: 0.0,
+            paint_max: 0.0,
+        })
+    }
+
+    fn px(&self, v: f32) -> i32 {
+        ((v * self.scale).round() as i32).max(1)
+    }
+
+    fn monitor(&self, p: (i32, i32)) -> R {
+        self.monitors.iter().copied().find(|m| m.contains(p)).unwrap_or(self.shot.bounds())
+    }
+
+    unsafe fn draw_label(&self, sel: &R) {
+        fill(self.label.dc, &self.label.bounds(), PANEL);
+        text(self.label.dc, &self.font, &self.label.bounds(), &format!("{} × {}", sel.w(), sel.h()), INK);
+    }
+
+    unsafe fn draw_magnifier(&mut self) {
+        let (cx, cy) = self.cursor;
+        let cell = (self.mag.w - 2) / COLS;
+        let (mw, stride) = (COLS * cell, self.mag.w as usize);
+        fill(self.mag.dc, &self.mag.bounds(), PANEL);
+        for row in 0..ROWS {
+            for col in 0..COLS {
+                let c = self.shot.get(cx - COLS / 2 + col, cy - ROWS / 2 + row).unwrap_or(0);
+                let (x, y) = ((1 + col * cell) as usize, (1 + row * cell) as usize);
+                let px = self.mag.pixels_mut();
+                for line in y..y + cell as usize {
+                    px[line * stride + x..][..cell as usize].fill(c);
+                }
+            }
+        }
+        let dc = self.mag.dc;
+        let c = R::new(1 + COLS / 2 * cell, 1 + ROWS / 2 * cell, 1 + (COLS / 2 + 1) * cell, 1 + (ROWS / 2 + 1) * cell);
+        for f in c.frame(1) {
+            fill(dc, &f, 0xFFFFFF);
+        }
+        for f in c.inflate(1).frame(1) {
+            fill(dc, &f, 0x000000);
+        }
+        for f in self.mag.bounds().inflate(-1).frame(1) {
+            fill(dc, &f, ACCENT);
+        }
+        let top = 2 + ROWS * cell;
+        let mid = (top + self.mag.h) / 2;
+        let pos = format!("{}, {}", cx + self.origin.0, cy + self.origin.1);
+        text(dc, &self.font, &R::new(1, top, 1 + mw, mid), &pos, INK);
+        let color = self.shot.get(cx, cy).unwrap_or(0);
+        text(dc, &self.font, &R::new(1, mid, 1 + mw, self.mag.h - 1), &format!("#{color:06X}  按 C 复制"), INK);
+    }
+
+    /// Applies a new selection/mode, redraws widgets and invalidates changes.
+    fn update(&mut self, mode: Mode, sel: Option<R>) {
+        self.mode = mode;
+        let old = self.scene;
+        let mon = self.monitor(self.cursor);
+        let settled = matches!(mode, Mode::Selected | Mode::Drawing);
+        let bar = sel.filter(|_| settled).map(|s| {
+            let m = self.monitor((s.r - 1, s.b - 1));
+            place_toolbar(&s, self.bar.w, self.bar.h, self.px(8.0), &m)
+        });
+        self.hover = bar.filter(|_| mode == Mode::Selected).and_then(|r| self.item_at(&r, self.cursor));
+        let magnify = matches!(mode, Mode::Idle | Mode::Pressed(_) | Mode::Dragging(_) | Mode::Resizing(..));
+        let gap = self.px(8.0);
+        let new = Scene {
+            sel,
+            // On a very small selection the handles would hide the content.
+            handles: sel.is_some_and(|s| s.w().min(s.h()) >= 3 * self.knob.w),
+            mag: magnify.then(|| place_magnifier(self.cursor, self.mag.w, self.mag.h, self.px(20.0), &mon)),
+            bar,
+            tip: bar.filter(|_| self.hover.is_some() || self.note.is_some()).map(|r| {
+                let (w, h) = (self.tip.w, self.tip.h);
+                if self.note.is_some() {
+                    return place_magnifier(self.cursor, w, h, self.px(18.0), &mon);
+                }
+                let t = if r.b + gap / 2 + h <= mon.b { r.b + gap / 2 } else { r.t - gap / 2 - h };
+                let l = self.cursor.0 - w / 2;
+                R::new(l, t, l + w, t + h).shift_into(&mon)
+            }),
+            label: sel.map(|s| {
+                let (w, h) = (self.label.w, self.label.h);
+                let t = if s.t - gap - h >= 0 { s.t - gap - h } else { s.t + gap };
+                R::new(s.l, t, s.l + w, t + h).shift_into(&self.shot.bounds())
+            }),
+        };
+        unsafe {
+            if new.mag.is_some() {
+                self.draw_magnifier();
+            }
+            if let Some(s) = self.note.as_deref().or(self.hover.map(Btn::hint)) {
+                fill(self.tip.dc, &self.tip.bounds(), 0x3A4049);
+                text(self.tip.dc, &self.font, &self.tip.bounds(), s, INK);
+            }
+            if let Some(s) = sel.filter(|_| old.sel != sel) {
+                self.draw_label(&s);
+            }
+        }
+        self.scene = new;
+        self.invalidate(&old, &new);
+    }
+
+    fn invalidate(&self, old: &Scene, new: &Scene) {
+        if self.hwnd.is_null() {
+            return; // a null window would invalidate the entire desktop
+        }
+        unsafe {
+            let inv = |r: &R| {
+                InvalidateRect(self.hwnd, &rect(r), 0);
+            };
+            if old.sel != new.sel || old.handles != new.handles {
+                for s in [old.sel, new.sel].into_iter().flatten() {
+                    s.bands(self.px(7.0)).iter().for_each(inv);
+                }
+                if (self.dim.is_some() || self.work.is_some()) && old.sel != new.sel {
+                    let a = old.sel.unwrap_or_default();
+                    let b = new.sel.unwrap_or_default();
+                    let ra = CreateRectRgn(a.l, a.t, a.r, a.b);
+                    let rb = CreateRectRgn(b.l, b.t, b.r, b.b);
+                    CombineRgn(ra, ra, rb, RGN_XOR);
+                    InvalidateRgn(self.hwnd, ra, 0);
+                    DeleteObject(ra);
+                    DeleteObject(rb);
+                }
+                [old.label, new.label].iter().flatten().for_each(inv);
+            }
+            [old.mag, new.mag].iter().flatten().for_each(inv);
+            [old.tip, new.tip].iter().flatten().for_each(inv);
+            if old.bar != new.bar {
+                [old.bar, new.bar].iter().flatten().for_each(inv);
+            }
+        }
+    }
+
+    pub unsafe fn paint(&mut self, dc: HDC) {
+        let saved = SaveDC(dc);
+        for (r, d) in [(self.scene.tip, &self.tip), (self.scene.mag, &self.mag), (self.scene.bar, &self.bar), (self.scene.label, &self.label)] {
+            if let Some(r) = r {
+                blit(dc, &r, d, 0, 0);
+                exclude(dc, &r);
+            }
+        }
+        if let Some(s) = self.scene.sel.filter(|_| self.scene.handles) {
+            for h in s.handles(self.knob.w / 2) {
+                if RectVisible(dc, &rect(&h)) != 0 {
+                    self.draw_knob(&h);
+                    blit(dc, &h, &self.knob, 0, 0);
+                    exclude(dc, &h);
+                }
+            }
+        }
+        self.paint_base(dc);
+        RestoreDC(dc, saved);
+    }
+
+    /// A round handle with a white ring, blended over what lies beneath it.
+    unsafe fn draw_knob(&mut self, at: &R) {
+        let dc = self.knob.dc;
+        let saved = SaveDC(dc);
+        SetViewportOrgEx(dc, -at.l, -at.t, null_mut());
+        self.paint_base(dc);
+        RestoreDC(dc, saved);
+        let (w, half) = (self.knob.w, self.knob.w as f32 / 2.0);
+        let outer = half - 1.0;
+        let inner = outer - (1.5 * self.scale).max(1.0);
+        let cover = |v: f32| ((v + 0.5).clamp(0.0, 1.0) * 255.0) as u32;
+        for (i, p) in self.knob.pixels_mut().iter_mut().enumerate() {
+            let x = (i as i32 % w) as f32 + 0.5 - half;
+            let y = (i as i32 / w) as f32 + 0.5 - half;
+            let d = x.hypot(y);
+            *p = mix(*p, 0xFFFFFF, cover(outer - d));
+            *p = mix(*p, ACCENT, cover(inner - d));
+        }
+    }
+
+    /// Border, selected area and surroundings.
+    unsafe fn paint_base(&self, dc: HDC) {
+        if let Some(s) = self.scene.sel {
+            let t = self.px(2.0);
+            // At a screen edge the border moves inside so it stays visible.
+            let inner = s.inflate(t).intersect(&self.shot.bounds()).inflate(-t);
+            for f in inner.frame(t) {
+                fill(dc, &f, ACCENT);
+                exclude(dc, &f);
+            }
+            if self.dim.is_some() || self.work.is_some() {
+                blit(dc, &s, self.work.as_ref().unwrap_or(&self.shot), s.l, s.t);
+                exclude(dc, &s);
+            }
+        }
+        blit(dc, &self.shot.bounds(), self.dim.as_ref().unwrap_or(&self.shot), 0, 0);
+    }
+
+    fn item_at(&self, bar: &R, p: (i32, i32)) -> Option<Btn> {
+        let q = (p.0 - bar.l, p.1 - bar.t);
+        self.layout.items.iter().find(|(r, _)| r.contains(q)).map(|i| i.1)
+    }
+
+    fn button_at(&self, p: (i32, i32)) -> Option<Btn> {
+        self.item_at(&self.scene.bar?, p)
+    }
+
+    /// Redraws the toolbar after a tool, style or history change.
+    fn refresh_bar(&mut self) {
+        self.layout = toolbar::layout(self.tool, self.scale);
+        let state = State {
+            tool: self.tool,
+            style: self.style,
+            can_undo: !self.shapes.is_empty() || self.live.is_some(),
+            can_redo: !self.undone.is_empty(),
+        };
+        if let Some(d) = toolbar::draw(&self.layout, &state, self.scale) {
+            self.bar = d;
+        }
+        // Same place, new picture: the comparison in invalidate() misses that.
+        self.invalidate_rect(self.scene.bar);
+        self.update(self.mode, self.scene.sel);
+    }
+
+    fn invalidate_rect(&self, r: Option<R>) {
+        if let Some(r) = r.filter(|_| !self.hwnd.is_null()) {
+            unsafe {
+                InvalidateRect(self.hwnd, &rect(&r), 0);
+            }
+        }
+    }
+
+    /// Rebuilds `area` of the annotated picture from the screenshot.
+    fn redraw(&mut self, area: R) {
+        let r = area.intersect(&self.shot.bounds());
+        let Some(work) = self.work.as_mut().filter(|_| !r.is_empty()) else { return };
+        unsafe {
+            blit(work.dc, &r, &self.shot, r.l, r.t);
+        }
+        for s in self.shapes.iter().chain(&self.live) {
+            s.draw(work, &self.shot, &r);
+        }
+        if let Some(t) = self.live.as_ref().filter(|s| s.kind == Kind::Text) {
+            unsafe {
+                fill(work.dc, &t.caret(), t.color);
+            }
+        }
+        self.invalidate_rect(Some(r));
+    }
+
+    /// Changes the shape in progress and redraws what that affects.
+    fn edit_live(&mut self, f: impl FnOnce(&mut Shape)) {
+        let Some(s) = &mut self.live else { return };
+        let a = s.bounds();
+        f(s);
+        if s.kind == Kind::Text {
+            s.remeasure();
+        }
+        let b = s.bounds();
+        self.redraw(R::new(a.l.min(b.l), a.t.min(b.t), a.r.max(b.r), a.b.max(b.b)));
+    }
+
+    pub fn is_typing(&self) -> bool {
+        self.live.as_ref().is_some_and(|s| s.kind == Kind::Text)
+    }
+
+    fn size_for(&self, kind: Kind) -> f32 {
+        let n = self.style.size as f32;
+        self.scale
+            * match kind {
+                // Smaller blocks would leave text readable.
+                Kind::Mosaic | Kind::Smear => (3.5 + 1.6 * n).max(8.0),
+                Kind::Text => 8.0 + 2.0 * n,
+                Kind::Number => 7.0 + n,
+                _ => n / 2.0,
+            }
+    }
+
+    fn begin(&mut self, tool: Tool, p: (i32, i32)) {
+        if self.work.is_none() {
+            self.work = self.shot.crop(&self.shot.bounds());
+        }
+        if self.work.is_none() {
+            log::write("annotation: out of memory");
+            return;
+        }
+        let kind = match tool {
+            Tool::Shape if self.style.ellipse => Kind::Ellipse,
+            Tool::Shape => Kind::Rect,
+            Tool::Arrow => Kind::Arrow,
+            Tool::Pen => Kind::Pen,
+            Tool::Mosaic if self.style.brush => Kind::Smear,
+            Tool::Mosaic => Kind::Mosaic,
+            Tool::Text => Kind::Text,
+            Tool::Number => Kind::Number,
+        };
+        let n = self.shapes.iter().filter(|s| s.kind == Kind::Number).count() + 1;
+        let size = self.size_for(kind);
+        let mut s = Shape {
+            kind,
+            color: self.style.color,
+            size,
+            pts: vec![p],
+            text: if kind == Kind::Number { n.to_string() } else { String::new() },
+            extent: (0, 0),
+        };
+        if kind == Kind::Text {
+            s.remeasure();
+            s.pts[0].1 -= s.extent.1 / 2; // the click marks the middle of the line
+        }
+        let area = s.bounds();
+        self.live = Some(s);
+        self.redraw(area);
+        match kind {
+            Kind::Number => self.commit(),
+            Kind::Text => self.refresh_bar(),
+            _ => self.update(Mode::Drawing, self.scene.sel),
+        }
+    }
+
+    /// Finishes the shape in progress, dropping it if there is nothing to see.
+    pub fn commit(&mut self) {
+        let Some(s) = self.live.take() else { return };
+        let area = s.bounds();
+        if !s.is_stray() {
+            self.shapes.push(s);
+            self.undone.clear();
+        }
+        self.redraw(area);
+        self.refresh_bar();
+    }
+
+    fn undo(&mut self) {
+        let Some(s) = self.live.take().or_else(|| self.shapes.pop()) else { return };
+        let area = s.bounds();
+        if !s.is_stray() {
+            self.undone.push(s);
+        }
+        self.redraw(area);
+        self.refresh_bar();
+    }
+
+    fn redo(&mut self) {
+        let Some(s) = self.undone.pop() else { return };
+        let area = s.bounds();
+        self.shapes.push(s);
+        self.redraw(area);
+        self.refresh_bar();
+    }
+
+    /// One UTF-16 unit from the keyboard or the IME.
+    pub fn type_unit(&mut self, unit: u16) {
+        if !self.is_typing() {
+            return;
+        }
+        let units: Vec<u16> = self.surrogate.take().into_iter().chain([unit]).collect();
+        if (0xD800..0xDC00).contains(&unit) {
+            self.surrogate = Some(unit);
+            return;
+        }
+        let Some(c) = String::from_utf16(&units).ok().and_then(|s| s.chars().next()) else { return };
+        self.edit_live(|s| match c {
+            '\u{8}' => {
+                s.text.pop();
+            }
+            '\r' => s.text.push('\n'),
+            c if c.is_control() => {}
+            c => s.text.push(c),
+        });
+    }
+
+    fn set_style(&mut self, style: Style) {
+        self.style = style;
+        STYLE.set(style);
+        if let Some(kind) = self.live.as_ref().map(|s| s.kind) {
+            let size = self.size_for(kind);
+            self.edit_live(|s| (s.color, s.size) = (style.color, size));
+        }
+        self.refresh_bar();
+    }
+
+    /// The wheel resizes the active tool, also in the middle of a stroke.
+    pub fn scroll(&mut self, delta: i32) {
+        let Some(tool) = self.tool else { return };
+        self.wheel += delta;
+        let steps = self.wheel / 120;
+        self.wheel %= 120;
+        if steps == 0 {
+            return;
+        }
+        let size = (self.style.size + steps).clamp(1, toolbar::MAX_SIZE);
+        let name = match tool {
+            Tool::Text => "字号",
+            Tool::Number | Tool::Mosaic => "大小",
+            _ => "粗细",
+        };
+        self.note = Some(format!("{name}  {size}"));
+        self.set_style(Style { size, ..self.style });
+    }
+
+    pub fn press(&mut self, b: Btn) -> Option<Action> {
+        let style = self.style;
+        match b {
+            Btn::Tool(t) => {
+                self.commit();
+                self.tool = if self.tool == Some(t) { None } else { Some(t) };
+                self.refresh_bar();
+            }
+            Btn::Undo => self.undo(),
+            Btn::Redo => self.redo(),
+            Btn::Act(a) => return Some(a),
+            Btn::Ellipse(ellipse) => self.set_style(Style { ellipse, ..style }),
+            Btn::Brush(brush) => self.set_style(Style { brush, ..style }),
+            Btn::Size(i) => self.set_style(Style { size: toolbar::PRESETS[i], ..style }),
+            Btn::Color(color) => self.set_style(Style { color, ..style }),
+        }
+        None
+    }
+
+    /// Drops the active tool; false if there was none.
+    fn leave_tool(&mut self) -> bool {
+        self.commit();
+        let had = self.tool.take().is_some();
+        if had {
+            self.refresh_bar();
+        }
+        had
+    }
+
+    fn touched(&self, p: (i32, i32)) -> u8 {
+        self.scene.sel.map_or(0, |s| hit(&s, p, self.px(7.0)))
+    }
+
+    pub fn mouse_down(&mut self, p: (i32, i32)) -> Option<Action> {
+        self.cursor = p;
+        if self.mode == Mode::Selected {
+            if let Some(b) = self.button_at(p) {
+                return self.press(b);
+            }
+            if self.scene.bar.is_some_and(|r| r.contains(p)) {
+                return None;
+            }
+            if self.is_typing() {
+                self.commit();
+                return None;
+            }
+            let sel = self.scene.sel.unwrap_or_default();
+            let part = self.touched(p);
+            if let Some(t) = self.tool.filter(|_| part == INSIDE) {
+                self.begin(t, p);
+                return None;
+            }
+            // Starting a new selection would throw the annotations away.
+            if part == 0 && (self.tool.is_some() || !self.shapes.is_empty()) {
+                return None;
+            }
+            match part {
+                0 => self.update(Mode::Pressed(p), None),
+                INSIDE => self.update(Mode::Moving(p, sel), Some(sel)),
+                edges => self.update(Mode::Resizing(edges, sel), Some(sel)),
+            }
+        } else {
+            self.update(Mode::Pressed(p), None);
+        }
+        None
+    }
+
+    pub fn mouse_move(&mut self, p: (i32, i32)) {
+        if p == self.cursor {
+            return;
+        }
+        self.cursor = p;
+        if self.note.take().is_some() {
+            self.update(self.mode, self.scene.sel);
+        }
+        let all = self.shot.bounds();
+        match self.mode {
+            Mode::Idle => self.update(Mode::Idle, None),
+            Mode::Pressed(a) => {
+                if (p.0 - a.0).abs().max((p.1 - a.1).abs()) >= self.px(3.0) {
+                    self.update(Mode::Dragging(a), Some(R::from_points(a, p)));
+                }
+            }
+            Mode::Dragging(a) => self.update(self.mode, Some(R::from_points(a, p).intersect(&all))),
+            Mode::Moving(a, o) => {
+                self.update(self.mode, Some(o.offset(p.0 - a.0, p.1 - a.1).shift_into(&all)))
+            }
+            Mode::Resizing(e, o) => self.update(self.mode, Some(resize(&o, e, p, &all))),
+            Mode::Drawing => {
+                let s = self.scene.sel.unwrap_or(all);
+                let q = (p.0.clamp(s.l, s.r - 1), p.1.clamp(s.t, s.b - 1));
+                if let Some(l) = self.live.as_mut().filter(|l| l.is_stroke()) {
+                    // Only the end of the stroke changes, however long it is.
+                    if l.pts.last() != Some(&q) {
+                        l.pts.push(q);
+                        let area = l.tail();
+                        self.redraw(area);
+                    }
+                } else {
+                    self.edit_live(|l| {
+                        l.pts.truncate(1);
+                        l.pts.push(q);
+                    });
+                }
+            }
+            Mode::Selected => {
+                if self.scene.bar.map(|r| self.item_at(&r, p)) != Some(self.hover) {
+                    self.update(self.mode, self.scene.sel);
+                }
+            }
+        }
+    }
+
+    pub fn mouse_up(&mut self, p: (i32, i32)) {
+        self.mouse_move(p);
+        match self.mode {
+            // A click without dragging takes the whole monitor.
+            Mode::Pressed(_) => self.update(Mode::Selected, Some(self.monitor(p))),
+            Mode::Drawing => {
+                self.mode = Mode::Selected;
+                self.commit();
+            }
+            Mode::Dragging(_) | Mode::Moving(..) | Mode::Resizing(..) => {
+                self.update(Mode::Selected, self.scene.sel)
+            }
+            _ => {}
+        }
+    }
+
+    fn nudge(&mut self, dx: i32, dy: i32, grow: bool) {
+        let (Mode::Selected, Some(s)) = (self.mode, self.scene.sel) else { return };
+        let all = self.shot.bounds();
+        let n = if grow {
+            resize(&s, RIGHT | BOTTOM, ((s.r + dx).max(s.l + 1), (s.b + dy).max(s.t + 1)), &all)
+        } else {
+            s.offset(dx, dy).shift_into(&all)
+        };
+        self.update(Mode::Selected, Some(n));
+    }
+
+    fn cursor_shape(&self) -> *const u16 {
+        if self.mode != Mode::Selected {
+            return match self.mode {
+                Mode::Moving(..) => IDC_SIZEALL,
+                _ => IDC_CROSS,
+            };
+        }
+        if self.button_at(self.cursor).is_some() {
+            return IDC_HAND;
+        }
+        let idle = self.tool.is_none() && self.shapes.is_empty();
+        match self.touched(self.cursor) {
+            0 => if idle { IDC_CROSS } else { IDC_ARROW },
+            INSIDE if self.tool == Some(Tool::Text) => IDC_IBEAM,
+            INSIDE if self.tool.is_some() => IDC_CROSS,
+            INSIDE => IDC_SIZEALL,
+            e if e == LEFT || e == RIGHT => IDC_SIZEWE,
+            e if e == TOP || e == BOTTOM => IDC_SIZENS,
+            e if e == LEFT | TOP || e == RIGHT | BOTTOM => IDC_SIZENWSE,
+            _ => IDC_SIZENESW,
+        }
+    }
+}
+
+pub fn register() {
+    unsafe {
+        let name = wide("SniparusteOverlay");
+        let mut c: WNDCLASSEXW = std::mem::zeroed();
+        c.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        c.style = CS_DBLCLKS;
+        c.lpfnWndProc = Some(proc);
+        c.hInstance = GetModuleHandleW(null());
+        c.lpszClassName = name.as_ptr();
+        RegisterClassExW(&c);
+    }
+}
+
+pub fn is_open() -> bool {
+    !CURRENT.get().is_null()
+}
+
+/// Takes a screenshot and opens the selection window on top of it.
+pub fn start(dim: bool) {
+    if is_open() {
+        return;
+    }
+    let t = Instant::now();
+    let Some((shot, v)) = capture() else {
+        log::write("capture failed");
+        app::notify("截图失败", "无法读取屏幕，可能是会话已断开或锁定。");
+        return;
+    };
+    let captured = t.elapsed();
+    let cur = cursor();
+    let Some(o) = Overlay::new(shot, (v.l, v.t), dim, &monitors(), cur, scale_at(cur)) else {
+        log::write("overlay: out of memory");
+        app::notify("截图失败", "内存不足。");
+        return;
+    };
+    let prepared = t.elapsed();
+    if !open(o, v) {
+        log::write("overlay: window creation failed");
+        return;
+    }
+    log::write(&format!(
+        "snip {}x{} dim={dim} capture={:.1}ms prepare={:.1}ms visible={:.1}ms",
+        v.w(),
+        v.h(),
+        captured.as_secs_f64() * 1e3,
+        (prepared - captured).as_secs_f64() * 1e3,
+        t.elapsed().as_secs_f64() * 1e3
+    ));
+}
+
+fn open(o: Overlay, v: R) -> bool {
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            wide("SniparusteOverlay").as_ptr(),
+            wide("Sniparuste").as_ptr(),
+            WS_POPUP,
+            v.l,
+            v.t,
+            v.w(),
+            v.h(),
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if hwnd.is_null() {
+            return false;
+        }
+        let o = Box::into_raw(Box::new(o));
+        (*o).hwnd = hwnd;
+        (*o).update(Mode::Idle, None);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, o as isize);
+        CURRENT.set(hwnd);
+        // Without this an active Chinese IME would swallow the letter shortcuts.
+        ImmAssociateContext(hwnd, null_mut());
+        IME_ON.set(false);
+        SetWindowPos(hwnd, HWND_TOPMOST, v.l, v.t, v.w(), v.h(), SWP_NOACTIVATE);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        UpdateWindow(hwnd);
+        true
+    }
+}
+
+unsafe fn with<T>(hwnd: HWND, f: impl FnOnce(&mut Overlay) -> T) -> Option<T> {
+    let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Overlay;
+    p.as_mut().map(f)
+}
+
+unsafe fn finish(hwnd: HWND, action: Action) {
+    let t = Instant::now();
+    with(hwnd, |o| o.commit()); // text still being typed counts too
+    if action != Action::Cancel {
+        let Some(Some((r, o))) = with(hwnd, |o| o.scene.sel.map(|s| (s, o.origin))) else { return };
+        let Some(Some(img)) = with(hwnd, |o| o.work.as_ref().unwrap_or(&o.shot).crop(&r)) else {
+            app::notify("操作失败", "内存不足。");
+            return;
+        };
+        match action {
+            // The pin is painted before the overlay goes away: no gap, no flash.
+            Action::Pin => {
+                let ok = pin::create(img, r.l + o.0, r.t + o.1).is_some();
+                log::write(&format!(
+                    "pin {}x{} ok={ok} visible={:.1}ms",
+                    r.w(),
+                    r.h(),
+                    t.elapsed().as_secs_f64() * 1e3
+                ));
+                if !ok {
+                    app::notify("贴图失败", "无法创建贴图窗口。");
+                }
+            }
+            Action::Copy => {
+                if !export::copy_image(hwnd, &img) {
+                    app::notify("复制失败", "剪贴板正被其他程序占用，请重试。");
+                    return;
+                }
+            }
+            Action::Save => export::save(&img, app::config().save_dir(), app::save_done),
+            Action::Cancel => {}
+        }
+    }
+    DestroyWindow(hwnd);
+}
+
+unsafe fn key(hwnd: HWND, vk: u16) {
+    let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+    let shift = GetKeyState(VK_SHIFT as i32) < 0;
+    if with(hwnd, |o| o.is_typing()) == Some(true) {
+        // Letters belong to the text, so only a few keys act here.
+        match vk {
+            VK_ESCAPE => with(hwnd, |o| o.commit()),
+            VK_RETURN if ctrl => with(hwnd, |o| o.commit()),
+            0x5A if ctrl => with(hwnd, |o| o.undo()),
+            _ => None,
+        };
+        return;
+    }
+    match vk {
+        VK_ESCAPE => {
+            if with(hwnd, |o| o.leave_tool()) != Some(true) {
+                finish(hwnd, Action::Cancel);
+            }
+        }
+        0x31..=0x36 => {
+            with(hwnd, |o| {
+                if o.mode == Mode::Selected {
+                    o.press(Btn::Tool(TOOLS[vk as usize - 0x31]));
+                }
+            });
+        }
+        0x5A if ctrl => {
+            with(hwnd, |o| if shift { o.redo() } else { o.undo() });
+        }
+        0x59 if ctrl => {
+            with(hwnd, |o| o.redo());
+        }
+        VK_RETURN => finish(hwnd, Action::Copy),
+        0x43 if ctrl => finish(hwnd, Action::Copy),
+        0x54 => finish(hwnd, Action::Pin),
+        0x53 => finish(hwnd, Action::Save),
+        0x43 => {
+            let c = with(hwnd, |o| o.scene.mag.and_then(|_| o.shot.get(o.cursor.0, o.cursor.1))).flatten();
+            if let Some(c) = c {
+                export::copy_text(hwnd, &format!("#{c:06X}"));
+                finish(hwnd, Action::Cancel);
+            }
+        }
+        0x41 if ctrl => {
+            with(hwnd, |o| o.update(Mode::Selected, Some(o.monitor(o.cursor))));
+        }
+        VK_LEFT => {
+            with(hwnd, |o| o.nudge(-1, 0, shift));
+        }
+        VK_RIGHT => {
+            with(hwnd, |o| o.nudge(1, 0, shift));
+        }
+        VK_UP => {
+            with(hwnd, |o| o.nudge(0, -1, shift));
+        }
+        VK_DOWN => {
+            with(hwnd, |o| o.nudge(0, 1, shift));
+        }
+        _ => {}
+    }
+}
+
+/// The IME is on only while typing text; otherwise it would eat shortcuts.
+unsafe fn sync_ime(hwnd: HWND) {
+    let Some(caret) = with(hwnd, |o| o.live.as_ref().filter(|s| s.kind == Kind::Text).map(|s| s.caret())) else {
+        return;
+    };
+    if IME_ON.get() != caret.is_some() {
+        IME_ON.set(caret.is_some());
+        ImmAssociateContextEx(hwnd, null_mut(), if caret.is_some() { IACE_DEFAULT } else { 0 });
+    }
+    let Some(c) = caret else { return };
+    let imc = ImmGetContext(hwnd);
+    if !imc.is_null() {
+        let mut f: COMPOSITIONFORM = std::mem::zeroed();
+        f.dwStyle = CFS_POINT;
+        f.ptCurrentPos = POINT { x: c.l, y: c.t };
+        ImmSetCompositionWindow(imc, &f);
+        ImmReleaseContext(hwnd, imc);
+    }
+}
+
+fn point(lp: LPARAM) -> (i32, i32) {
+    (lp as u16 as i16 as i32, (lp >> 16) as u16 as i16 as i32)
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let t = Instant::now();
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            with(hwnd, |o| o.paint(dc));
+            EndPaint(hwnd, &ps);
+            with(hwnd, |o| {
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                o.paints += 1;
+                o.paint_total += ms;
+                o.paint_max = o.paint_max.max(ms);
+            });
+        }
+        WM_ERASEBKGND => return 1,
+        WM_SETCURSOR => {
+            if let Some(c) = with(hwnd, |o| o.cursor_shape()) {
+                SetCursor(LoadCursorW(null_mut(), c));
+            }
+            return 1;
+        }
+        WM_MOUSEMOVE => {
+            with(hwnd, |o| o.mouse_move(point(lp)));
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let p = point(lp);
+            let copy = msg == WM_LBUTTONDBLCLK
+                && with(hwnd, |o| o.tool.is_none() && o.button_at(p).is_none() && o.touched(p) == INSIDE)
+                    == Some(true);
+            if copy {
+                finish(hwnd, Action::Copy);
+                return 0;
+            }
+            SetCapture(hwnd);
+            if let Some(Some(a)) = with(hwnd, |o| o.mouse_down(p)) {
+                ReleaseCapture();
+                finish(hwnd, a);
+                return 0;
+            }
+            sync_ime(hwnd);
+        }
+        WM_MOUSEWHEEL => {
+            with(hwnd, |o| o.scroll((wp >> 16) as u16 as i16 as i32));
+            sync_ime(hwnd);
+        }
+        WM_CHAR => {
+            with(hwnd, |o| o.type_unit(wp as u16));
+            sync_ime(hwnd);
+        }
+        WM_LBUTTONUP => {
+            with(hwnd, |o| o.mouse_up(point(lp)));
+            ReleaseCapture();
+        }
+        // Right click leaves the tool, then the selection, then the overlay.
+        WM_RBUTTONUP => {
+            let cleared = with(hwnd, |o| {
+                o.cursor = point(lp);
+                if o.leave_tool() {
+                    return true;
+                }
+                o.shapes.clear();
+                o.undone.clear();
+                let had = o.scene.sel.is_some();
+                o.update(Mode::Idle, None);
+                o.work = None;
+                had
+            });
+            if cleared != Some(true) {
+                finish(hwnd, Action::Cancel);
+            }
+            sync_ime(hwnd);
+        }
+        WM_KEYDOWN => {
+            key(hwnd, wp as u16);
+            sync_ime(hwnd);
+        }
+        // The frozen picture no longer matches the desktop: give up cleanly.
+        WM_DISPLAYCHANGE => {
+            log::write("display changed during snip, cancelled");
+            finish(hwnd, Action::Cancel);
+        }
+        WM_NCDESTROY => {
+            CURRENT.set(null_mut());
+            let p = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Overlay;
+            if !p.is_null() {
+                let o = Box::from_raw(p);
+                log::write(&format!(
+                    "snip closed: {} paints, avg {:.2}ms, max {:.2}ms",
+                    o.paints,
+                    o.paint_total / o.paints.max(1) as f64,
+                    o.paint_max
+                ));
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+/// Draws one of everything through the real input path; used by `--selftest`.
+pub fn exercise(o: &mut Overlay) -> String {
+    let t = Instant::now();
+    let mut max = 0f64;
+    let mut drag = |o: &mut Overlay, pts: &[(i32, i32)]| {
+        o.mouse_down(pts[0]);
+        for w in pts.windows(2) {
+            for i in 1..=20 {
+                let t = Instant::now();
+                o.mouse_move((w[0].0 + (w[1].0 - w[0].0) * i / 20, w[0].1 + (w[1].1 - w[0].1) * i / 20));
+                max = max.max(t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        o.mouse_up(pts[pts.len() - 1]);
+    };
+    let color = |i: usize| Btn::Color(toolbar::COLORS[i]);
+    let old = o.style;
+    let mut bad = Vec::new();
+    o.press(Btn::Size(1));
+    o.press(Btn::Ellipse(false));
+    o.press(color(0));
+    o.press(Btn::Tool(Tool::Shape));
+    drag(o, &[(700, 600), (1300, 950)]);
+    o.press(Btn::Ellipse(true));
+    o.press(color(4));
+    drag(o, &[(1400, 600), (2000, 950)]);
+    o.press(Btn::Tool(Tool::Arrow));
+    o.press(color(1));
+    drag(o, &[(2100, 950), (2800, 620)]);
+    o.press(Btn::Tool(Tool::Pen));
+    o.press(color(3));
+    drag(o, &[(700, 1300), (850, 1050), (1000, 1300), (1150, 1050), (1300, 1300)]);
+    o.press(Btn::Tool(Tool::Mosaic));
+    o.press(Btn::Brush(false));
+    drag(o, &[(1400, 1050), (2000, 1180)]);
+    o.press(Btn::Brush(true));
+    drag(o, &[(1430, 1300), (1700, 1240), (1970, 1330)]);
+    o.press(Btn::Tool(Tool::Text));
+    o.press(color(5));
+    o.mouse_down((2100, 1150));
+    if !o.is_typing() {
+        bad.push("typing");
+    }
+    for u in "中文 Text 😀x\u{8}\r第二行".encode_utf16() {
+        o.type_unit(u);
+    }
+    if o.live.as_ref().map(|s| s.text.as_str()) != Some("中文 Text 😀\n第二行") {
+        bad.push("typed text");
+    }
+    o.press(Btn::Tool(Tool::Number)); // also finishes the text
+    o.press(color(0));
+    for x in [2150, 2300, 2450] {
+        o.mouse_down((x, 1400));
+        o.mouse_up((x, 1400));
+    }
+    if o.shapes.len() != 10 || o.shapes[9].text != "3" {
+        bad.push("shape count");
+    }
+    let all = |o: &Overlay| o.work.as_ref().map(|w| w.pixels().iter().map(|p| p & 0xFF_FFFF).collect::<Vec<_>>());
+    let done = all(o);
+    for _ in 0..10 {
+        o.press(Btn::Undo);
+    }
+    let shot: Vec<u32> = o.shot.pixels().iter().map(|p| p & 0xFF_FFFF).collect();
+    if !o.shapes.is_empty() || all(o) != Some(shot) {
+        bad.push("undo restores the screenshot");
+    }
+    for _ in 0..10 {
+        o.press(Btn::Redo);
+    }
+    if o.shapes.len() != 10 || all(o) != done {
+        bad.push("redo restores the drawing");
+    }
+    o.mouse_down((20, 20)); // outside: must not discard the work
+    o.mouse_up((20, 20));
+    if o.shapes.len() != 10 || o.mode != Mode::Selected {
+        bad.push("click outside keeps the drawing");
+    }
+    // The wheel: whole notches, split notches, limits, and during a stroke.
+    o.press(Btn::Tool(Tool::Pen));
+    o.scroll(240);
+    o.scroll(-60);
+    o.scroll(-60);
+    if o.style.size != 9 {
+        bad.push("wheel steps");
+    }
+    o.scroll(-120 * 99);
+    let low = o.style.size;
+    o.scroll(120 * 99);
+    if (low, o.style.size) != (1, toolbar::MAX_SIZE) {
+        bad.push("wheel limits");
+    }
+    o.press(Btn::Size(1));
+    o.mouse_down((900, 800));
+    for i in 1..60 {
+        o.mouse_move((900 + i * 10, 800 + i % 7 * 9));
+        if i % 6 == 0 {
+            o.scroll(if i < 30 { 360 } else { -480 });
+        }
+    }
+    let live = all(o);
+    o.redraw(o.shot.bounds());
+    if live != all(o) {
+        bad.push("wheel during a stroke");
+    }
+    o.mouse_up((1490, 800));
+    o.press(Btn::Undo);
+    if all(o) != done {
+        bad.push("undo after wheel");
+    }
+    o.press(Btn::Size(1));
+    o.press(Btn::Tool(Tool::Shape));
+    o.mouse_move((1000, 700));
+    o.scroll(240);
+    STYLE.set(old);
+    let result = if bad.is_empty() { "all checks ok".into() } else { format!("FAILED {bad:?}") };
+    format!("annotations: {result}, slowest step {max:.1}ms, total {:.0}ms", t.elapsed().as_secs_f64() * 1e3)
+}
+
+/// A long scribble, as with a fast mouse: time per step early and late.
+pub fn scribble(o: &mut Overlay, tool: Tool) -> String {
+    if o.tool != Some(tool) {
+        o.press(Btn::Tool(tool));
+    }
+    let at = |i: i32| {
+        let a = i as f32 * 0.05;
+        (1800 + (a.cos() * (200.0 + i as f32 * 0.3)) as i32, 1100 + (a.sin() * 500.0) as i32)
+    };
+    o.mouse_down(at(0));
+    let mut ms = Vec::new();
+    for i in 1..=2000 {
+        let t = Instant::now();
+        o.mouse_move(at(i));
+        ms.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let line = format!("{tool:?} stroke of 2000 points: first 100 avg {:.2}ms, last 100 avg {:.2}ms", avg(&ms[..100]), avg(&ms[1900..]));
+    let px = |o: &Overlay| o.work.as_ref().map(|w| w.pixels().iter().map(|p| p & 0xFF_FFFF).collect::<Vec<_>>());
+    let stepwise = px(o);
+    o.redraw(o.shot.bounds());
+    let same = stepwise == px(o);
+    o.mouse_up(at(2000));
+    o.press(Btn::Undo);
+    format!("{line}, matches full redraw={same}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Draws the README picture from a background image:
+    /// SCENE=in.png OUT=out.png cargo test readme_picture -- --ignored
+    #[test]
+    #[ignore = "a tool, not a check"]
+    fn readme_picture() {
+        let input = std::fs::File::open(std::env::var("SCENE").unwrap()).unwrap();
+        let mut r = png::Decoder::new(input).read_info().unwrap();
+        let mut buf = vec![0; r.output_buffer_size()];
+        let i = r.next_frame(&mut buf).unwrap();
+        let mut shot = Dib::new(i.width as i32, i.height as i32).unwrap();
+        for (o, p) in shot.pixels_mut().iter_mut().zip(buf.chunks_exact(i.color_type.samples())) {
+            *o = (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
+        }
+        let all = shot.bounds();
+        let mut o = Overlay::new(shot, (0, 0), true, &[all], (90, 160), 1.5).unwrap();
+        let drag = |o: &mut Overlay, a: (i32, i32), b: (i32, i32)| {
+            o.mouse_down(a);
+            for i in 1..=30 {
+                o.mouse_move((a.0 + (b.0 - a.0) * i / 30, a.1 + (b.1 - a.1) * i / 30));
+            }
+            o.mouse_up(b);
+        };
+        let color = |i: usize| Btn::Color(toolbar::COLORS[i]);
+        drag(&mut o, (110, 180), (1609, 899));
+        o.press(Btn::Size(1));
+        o.press(color(0));
+        o.press(Btn::Tool(Tool::Shape));
+        drag(&mut o, (1453, 327), (1521, 388));
+        o.press(Btn::Tool(Tool::Mosaic));
+        o.press(Btn::Size(0));
+        drag(&mut o, (1278, 588), (1405, 588));
+        o.press(Btn::Size(1));
+        o.press(Btn::Tool(Tool::Arrow));
+        o.press(color(2));
+        o.scroll(240);
+        drag(&mut o, (600, 600), (436, 742));
+        o.press(Btn::Size(1));
+        o.press(Btn::Tool(Tool::Text));
+        o.press(color(5));
+        o.mouse_down((612, 585));
+        "Land here".encode_utf16().for_each(|u| o.type_unit(u));
+        o.press(Btn::Tool(Tool::Number));
+        o.press(color(0));
+        for p in [(170, 240), (1550, 215), (1550, 465)] {
+            o.mouse_down(p);
+            o.mouse_up(p);
+        }
+        o.mouse_move((800, 850));
+        let canvas = Dib::new(all.w(), all.h()).unwrap();
+        unsafe {
+            o.paint(canvas.dc);
+        }
+        let out = std::fs::File::create(std::env::var("OUT").unwrap()).unwrap();
+        export::encode_png(std::io::BufWriter::new(out), canvas.pixels(), all.w() as u32, all.h() as u32).unwrap();
+    }
+}

@@ -1,0 +1,342 @@
+//! The settings window. Changes apply as soon as they are saved.
+
+use crate::config::{hotkey_name, Config, Dim};
+use crate::gdi::*;
+use crate::{app, log};
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::Ime::ImmAssociateContext;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// Centers a label vertically (missing from the bindings used here).
+const SS_CENTERIMAGE: u32 = 0x200;
+const SNIP: i32 = 10;
+const PIN: i32 = 11;
+const DIM: i32 = 12;
+const BORDER: i32 = 13;
+const SHADOW: i32 = 14;
+const DIR: i32 = 15;
+const BROWSE: i32 = 16;
+/// The remark beside a hotkey field has the id of the field plus this.
+const REMARK: i32 = 100;
+/// A key press caught by the hook: wparam is the modifiers << 16 | key.
+const WM_CAUGHT: u32 = WM_APP + 2;
+
+thread_local! {
+    static OPEN: Cell<HWND> = const { Cell::new(null_mut()) };
+    /// The hotkey field being filled in, and the hook feeding it.
+    static FIELD: Cell<HWND> = const { Cell::new(null_mut()) };
+    static HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) };
+    static FONT: RefCell<Option<Font>> = const { RefCell::new(None) };
+}
+
+/// Lets Tab, Enter and Esc work in the window. True if `m` was handled.
+pub fn dialog_message(m: &MSG) -> bool {
+    let h = OPEN.get();
+    !h.is_null() && unsafe { IsDialogMessageW(h, m) != 0 }
+}
+
+pub fn register() {
+    unsafe {
+        let name = wide("SniparusteSettings");
+        let mut c: WNDCLASSEXW = std::mem::zeroed();
+        c.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        c.lpfnWndProc = Some(proc);
+        c.hInstance = GetModuleHandleW(null());
+        c.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+        c.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+        (c.hIcon, c.hIconSm) = app::window_icons();
+        c.lpszClassName = name.as_ptr();
+        RegisterClassExW(&c);
+    }
+}
+
+unsafe fn get_text(parent: HWND, id: i32) -> String {
+    let h = GetDlgItem(parent, id);
+    let mut buf = vec![0u16; GetWindowTextLengthW(h) as usize + 1];
+    let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+unsafe fn warn(hwnd: HWND, s: &str) {
+    MessageBoxW(hwnd, wide(s).as_ptr(), wide("Sniparuste 设置").as_ptr(), MB_OK | MB_ICONWARNING);
+}
+
+/// Opens the window, or brings the open one to the front.
+pub fn open() -> HWND {
+    let old = OPEN.get();
+    if !old.is_null() {
+        unsafe {
+            SetForegroundWindow(old);
+        }
+        return old;
+    }
+    unsafe {
+        let at = cursor();
+        let scale = scale_at(at);
+        let px = |v: i32| (v as f32 * scale).round() as i32;
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        let mut r = RECT { left: 0, top: 0, right: px(440), bottom: px(336) };
+        AdjustWindowRectEx(&mut r, style, 0, 0);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST), &mut mi);
+        let (w, h, work) = (r.right - r.left, r.bottom - r.top, mi.rcWork);
+        let hwnd = CreateWindowExW(
+            WS_EX_CONTROLPARENT | WS_EX_TOPMOST,
+            wide("SniparusteSettings").as_ptr(),
+            wide("Sniparuste 设置").as_ptr(),
+            style,
+            (work.left + work.right - w) / 2,
+            (work.top + work.bottom - h) / 2,
+            w,
+            h,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if hwnd.is_null() {
+            log::write("settings window creation failed");
+            return hwnd;
+        }
+        OPEN.set(hwnd);
+        // Otherwise pressing the current hotkey would act instead of being read.
+        app::suspend_hotkeys();
+        let font = Font::new(px(13));
+        let add = |class: &str, text: &str, style: u32, id: i32, x: i32, y: i32, w: i32, h: i32| {
+            let edge = if class == "EDIT" { WS_EX_CLIENTEDGE } else { 0 };
+            let c = CreateWindowExW(
+                edge,
+                wide(class).as_ptr(),
+                wide(text).as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                px(x),
+                px(y),
+                px(w),
+                px(h),
+                hwnd,
+                id as isize as HMENU,
+                GetModuleHandleW(null()),
+                null(),
+            );
+            SendMessageW(c, WM_SETFONT, font.0 as usize, 1);
+            c
+        };
+        let c = app::config();
+        let edit = WS_TABSTOP | ES_AUTOHSCROLL as u32;
+        let push = WS_TABSTOP | BS_PUSHBUTTON as u32;
+        for (id, label, value, y) in
+            [(SNIP, "截图热键", &c.snip_hotkey, 20), (PIN, "贴图热键", &c.pin_hotkey, 56)]
+        {
+            add("STATIC", label, SS_CENTERIMAGE, 0, 20, y, 80, 26);
+            let e = add("EDIT", value, edit | ES_READONLY as u32, id, 104, y, 150, 26);
+            add("STATIC", "点进输入框后按键", SS_CENTERIMAGE, id + REMARK, 264, y, 170, 26);
+            ImmAssociateContext(e, null_mut());
+            SetWindowSubclass(e, Some(hotkey_proc), 1, 0);
+        }
+        let check = WS_TABSTOP | BS_AUTOCHECKBOX as u32;
+        for (id, label, on, y) in [
+            (DIM, "截图时让选区外变暗（远程网络慢时可关闭）", c.dim == Dim::Always, 98),
+            (BORDER, "贴图显示 1 像素边框", c.pin_border, 128),
+            (SHADOW, "贴图显示发光阴影", c.pin_shadow, 158),
+        ] {
+            let b = add("BUTTON", label, check, id, 20, y, 400, 24);
+            SendMessageW(b, BM_SETCHECK, on as usize, 0);
+        }
+        add("STATIC", "保存目录（留空则存到“图片\\Sniparuste”）", 0, 0, 20, 196, 400, 20);
+        add("EDIT", &c.save_dir, edit, DIR, 20, 220, 312, 26);
+        add("BUTTON", "浏览...", push, BROWSE, 340, 220, 80, 26);
+        add("BUTTON", "保存", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, 240, 288, 86, 30);
+        add("BUTTON", "取消", push, IDCANCEL, 334, 288, 86, 30);
+        FONT.set(Some(font));
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(GetDlgItem(hwnd, IDOK));
+        hwnd
+    }
+}
+
+unsafe fn browse(hwnd: HWND) {
+    CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+    let title = wide("选择截图保存目录");
+    let mut b: BROWSEINFOW = std::mem::zeroed();
+    b.hwndOwner = hwnd;
+    b.lpszTitle = title.as_ptr();
+    b.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    let id = SHBrowseForFolderW(&b);
+    if !id.is_null() {
+        let mut path = [0u16; 260];
+        if SHGetPathFromIDListW(id, path.as_mut_ptr()) != 0 {
+            SetWindowTextW(GetDlgItem(hwnd, DIR), path.as_ptr());
+        }
+        CoTaskMemFree(id as _);
+    }
+}
+
+unsafe fn save(hwnd: HWND) {
+    let on = |id: i32| SendMessageW(GetDlgItem(hwnd, id), BM_GETCHECK, 0, 0) != 0;
+    let c = Config {
+        snip_hotkey: get_text(hwnd, SNIP),
+        pin_hotkey: get_text(hwnd, PIN),
+        dim: if on(DIM) { Dim::Always } else { Dim::Never },
+        save_dir: get_text(hwnd, DIR).trim().trim_matches('"').to_string(),
+        pin_border: on(BORDER),
+        pin_shadow: on(SHADOW),
+    };
+    if !c.save_dir.is_empty() && !Path::new(&c.save_dir).is_absolute() {
+        return warn(hwnd, "保存目录要写完整路径，例如 D:\\截图。");
+    }
+    if c.snip_hotkey == c.pin_hotkey {
+        return warn(hwnd, "两个热键不能相同。");
+    }
+    let taken = app::try_hotkeys(&c);
+    app::suspend_hotkeys();
+    if !taken.is_empty() {
+        return warn(hwnd, &format!("热键 {} 已被其他程序占用。\n请换一个，或先退出占用它的程序（例如 Snipaste 默认使用 F1 和 F3）。", taken.join("、")));
+    }
+    if let Err(e) = c.store() {
+        return warn(hwnd, &format!("无法写入配置文件：\n{e}"));
+    }
+    app::apply_config(c);
+    DestroyWindow(hwnd);
+}
+
+unsafe fn modifiers() -> u32 {
+    // The asynchronous state is also right inside the hook.
+    let down = |k: u16| (GetAsyncKeyState(k as i32) < 0) as u32;
+    down(VK_MENU) | down(VK_CONTROL) << 1 | down(VK_SHIFT) << 2 | (down(VK_LWIN) | down(VK_RWIN)) << 3
+}
+
+fn is_modifier(vk: u16) -> bool {
+    matches!(vk, VK_SHIFT | VK_CONTROL | VK_MENU | VK_LWIN | VK_RWIN) || (VK_LSHIFT..=VK_RMENU).contains(&vk)
+}
+
+/// A hotkey owned by another program never arrives as a normal key press: it
+/// just triggers that program. The hook sees keys earlier, so the field can
+/// show the key and say that it is taken.
+unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let field = FIELD.get();
+    if code == HC_ACTION as i32 && !field.is_null() && matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        let vk = (*(lp as *const KBDLLHOOKSTRUCT)).vkCode as u16;
+        let mods = modifiers();
+        let leaves = mods & !4 == 0 && matches!(vk, VK_TAB | VK_ESCAPE | VK_RETURN);
+        let system = mods == 1 && matches!(vk, VK_TAB | VK_F4 | VK_ESCAPE);
+        if !is_modifier(vk) && !leaves && !system {
+            PostMessageW(field, WM_CAUGHT, (mods << 16 | vk as u32) as usize, 0);
+            return 1;
+        }
+    }
+    CallNextHookEx(null_mut(), code, wp, lp)
+}
+
+unsafe fn catch_keys(field: HWND) {
+    release_keys();
+    FIELD.set(field);
+    HOOK.set(SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), GetModuleHandleW(null()), 0));
+}
+
+unsafe fn release_keys() {
+    FIELD.set(null_mut());
+    let h = HOOK.replace(null_mut());
+    if !h.is_null() {
+        UnhookWindowsHookEx(h);
+    }
+}
+
+/// Shows a pressed combination in the field, with a remark on whether it works.
+unsafe fn take_hotkey(h: HWND, mods: u32, vk: u16) {
+    // A bare letter as a global hotkey would break typing.
+    let safe = mods & !4 != 0 || (0x70..=0x87).contains(&vk) || vk == VK_SNAPSHOT;
+    let remark = match hotkey_name(mods, vk as u32) {
+        None => "这个键不支持",
+        Some(_) if !safe => "请加上 Ctrl、Alt 或 Win",
+        Some(s) => {
+            SetWindowTextW(h, wide(&s).as_ptr());
+            if app::hotkey_is_free(mods, vk as u32) {
+                "✓ 可用"
+            } else {
+                "✗ 已被其他程序占用"
+            }
+        }
+    };
+    let label = GetDlgItem(GetParent(h), GetDlgCtrlID(h) + REMARK);
+    SetWindowTextW(label, wide(remark).as_ptr());
+}
+
+/// A read-only edit field that shows the key combination being pressed.
+unsafe extern "system" fn hotkey_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    let vk = wp as u16;
+    match msg {
+        WM_GETDLGCODE => return DLGC_WANTALLKEYS as LRESULT,
+        WM_SETFOCUS => {
+            catch_keys(h);
+            let label = GetDlgItem(GetParent(h), GetDlgCtrlID(h) + REMARK);
+            SetWindowTextW(label, wide("请按下新的热键...").as_ptr());
+        }
+        WM_KILLFOCUS | WM_DESTROY => release_keys(),
+        WM_CAUGHT => {
+            take_hotkey(h, wp as u32 >> 16, vk);
+            return 0;
+        }
+        // Only keys the hook let through, or all of them if it is missing.
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let (mods, parent) = (modifiers(), GetParent(h));
+            match vk {
+                VK_TAB => {
+                    SetFocus(GetNextDlgTabItem(parent, h, (mods & 4 != 0) as i32));
+                }
+                VK_ESCAPE if mods == 0 => {
+                    PostMessageW(parent, WM_CLOSE, 0, 0);
+                }
+                VK_RETURN if mods == 0 => {
+                    PostMessageW(parent, WM_COMMAND, IDOK as usize, 0);
+                }
+                // Alt+F4 has to reach the window.
+                VK_F4 if mods == 1 => return DefSubclassProc(h, msg, wp, lp),
+                _ if is_modifier(vk) => {}
+                _ => take_hotkey(h, mods, vk),
+            }
+            return 0;
+        }
+        WM_CHAR | WM_SYSCHAR => return 0,
+        _ => {}
+    }
+    DefSubclassProc(h, msg, wp, lp)
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND => match (wp & 0xFFFF) as i32 {
+            IDOK => save(hwnd),
+            IDCANCEL => {
+                DestroyWindow(hwnd);
+            }
+            BROWSE => browse(hwnd),
+            _ => {}
+        },
+        // Plain window background behind labels and check boxes.
+        WM_CTLCOLORSTATIC => {
+            SetBkColor(wp as HDC, GetSysColor(COLOR_WINDOW));
+            return GetSysColorBrush(COLOR_WINDOW) as LRESULT;
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+        }
+        WM_DESTROY => {
+            OPEN.set(null_mut());
+            release_keys();
+            app::resume_hotkeys();
+        }
+        WM_NCDESTROY => FONT.set(None),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}

@@ -1,0 +1,134 @@
+<div align="center">
+
+<img src="assets/app.svg" width="128" alt="Sniparuste icon">
+
+# Sniparuste
+
+**Snip it. Pin it. Keep working.**
+
+A tiny, fast screenshot and pin tool for Windows, written in Rust<br>
+and tuned to stay smooth on 4K displays, weak CPUs and remote desktops.
+
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2B%20x64-1D2F4F)
+![Rust](https://img.shields.io/badge/Rust-Win32%20%2B%20GDI-E4672B)
+![Size](https://img.shields.io/badge/exe-under%201%20MB-EDB24A)
+
+<img src="assets/screenshot.png" width="860" alt="Selecting an area and annotating it">
+
+</div>
+
+## Why
+
+Many screenshot tools lean on a GPU-accelerated UI framework. Over RDP, or on a small
+server, that often means software rendering, and every mouse move gets expensive.
+Sniparuste talks to Win32 and GDI directly and repaints only the pixels that changed.
+
+| Measured on an Intel N97, 3840 × 2160 | Time |
+| :-- | --: |
+| One step of dragging a selection | about 0.9 ms |
+| One step of a 2,000-point pen stroke | under 1 ms |
+| Pinning a full 4K screenshot | about 25–60 ms |
+
+<sub>Figures come from the built-in <code>--selftest</code>. They exclude the time a remote desktop needs to send the picture.</sub>
+
+## Features
+
+- 📐 **Snip** – drag an area, or click once for the whole monitor. Resize, move or nudge it by the pixel.
+- 📌 **Pin** – float any snip above other windows. Zoom, fade, rotate, flip, invert.
+- ✏️ **Annotate** – shapes, arrows, pen, mosaic, text and numbered markers, with undo and redo.
+- 🎨 **Pick colors** – a magnifier shows the pixel under the cursor; press <kbd>C</kbd> to copy its hex code.
+- ↩️ **Restore** – closed a pin by mistake? Bring it back from the tray menu.
+- 📦 **Portable** – one file, no installer, no runtime to install.
+
+> [!NOTE]
+> The user interface is currently in Simplified Chinese.
+
+## Install
+
+1. Download the latest zip from the **Releases** page and unpack it.
+2. Run `sniparuste.exe`. It lives in the system tray.
+
+The executable is not code-signed, so SmartScreen may warn you on first launch.
+Each release includes a SHA-256 checksum for verification.
+
+## Shortcuts
+
+Both global hotkeys can be changed in **Settings** (设置) from the tray menu.
+
+| Global | |
+| :-- | :-- |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>A</kbd> | Take a screenshot |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>V</kbd> | Pin the image on the clipboard |
+
+<details open>
+<summary><b>While snipping</b></summary>
+
+| Key | Action |
+| :-- | :-- |
+| <kbd>T</kbd> | Pin |
+| <kbd>Enter</kbd> or double-click | Copy |
+| <kbd>S</kbd> | Save as PNG |
+| <kbd>1</kbd> – <kbd>6</kbd> | Shape, arrow, pen, mosaic, text, number |
+| Mouse wheel | Change the size of the active tool |
+| <kbd>Ctrl</kbd> + <kbd>Z</kbd> / <kbd>Ctrl</kbd> + <kbd>Y</kbd> | Undo / redo |
+| Arrow keys | Move the selection by one pixel |
+| <kbd>Shift</kbd> + arrow keys | Resize the selection by one pixel |
+| <kbd>Ctrl</kbd> + <kbd>A</kbd> | Select the whole monitor |
+| <kbd>Esc</kbd> or right-click | Step back, then cancel |
+
+</details>
+
+<details>
+<summary><b>On a pinned image</b></summary>
+
+| Input | Action |
+| :-- | :-- |
+| Drag | Move |
+| Mouse wheel | Zoom |
+| <kbd>Ctrl</kbd> + mouse wheel | Change opacity |
+| <kbd>1</kbd> | Original size |
+| <kbd>Ctrl</kbd> + <kbd>C</kbd> / <kbd>Ctrl</kbd> + <kbd>S</kbd> | Copy / save |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> | Save as… |
+| Double-click or <kbd>Esc</kbd> | Close (can be restored) |
+| <kbd>Shift</kbd> + <kbd>Esc</kbd> | Close for good |
+| Right-click | Menu |
+
+</details>
+
+> [!TIP]
+> To hide passwords or ID numbers, use the largest mosaic size or cover them with a solid
+> shape. Text under fine mosaic can sometimes be reconstructed.
+
+## Build from source
+
+You need [Rust](https://rustup.rs) and the Visual Studio Build Tools with the C++ workload.
+
+```powershell
+cargo test
+cargo build --release
+```
+
+The result is `target\release\sniparuste.exe`.
+
+## Files
+
+| What | Where |
+| :-- | :-- |
+| Log | `%LOCALAPPDATA%\Sniparuste\sniparuste.log` |
+| Screenshots | `Pictures\Sniparuste`, unless changed in Settings |
+
+Sniparuste makes no network connections.
+
+## License
+
+[MIT](LICENSE)
+
+## Roadmap
+
+- [ ] macOS version
+- [ ] English user interface
+- [ ] Annotating pinned images
+
+---
+
+<sub>Sniparuste is an independent project with its own code and artwork. It is not affiliated with or endorsed by Snipaste.</sub>

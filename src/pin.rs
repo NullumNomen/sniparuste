@@ -1,0 +1,696 @@
+//! Pinned images. Each is a plain borderless window, so moving it is done by
+//! the window manager and an idle pin costs no CPU.
+
+use crate::fx::{self, Turn};
+use crate::gdi::{self, *};
+use crate::geom::{zoom_origin, R};
+use crate::{app, dialog, export};
+use std::cell::RefCell;
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::Ime::ImmAssociateContext;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const TIMER_SMOOTH: usize = 1;
+const BORDER: u32 = 0x1F8BFF;
+/// Closed pins kept for restoring: at most this many, and this many pixels.
+const KEEP_COUNT: usize = 10;
+const KEEP_PIXELS: i64 = 48_000_000;
+
+struct Pin {
+    img: Dib,
+    /// `img` with the color effects applied, when any is on.
+    fx: Option<Dib>,
+    gray: bool,
+    invert: bool,
+    /// High quality rendering at the current size, made once zooming settles.
+    scaled: Option<Dib>,
+    scale: f64,
+    alpha: u8,
+    topmost: bool,
+    shadow: bool,
+    glow: HWND,
+    /// Size and opacity the glow was last drawn for.
+    glow_for: (i32, i32, u8),
+    zooming: bool,
+    /// Set when closing: where to put the pin if it is restored.
+    keep_at: Option<(i32, i32)>,
+}
+
+impl Pin {
+    fn new(img: Dib) -> Pin {
+        Pin {
+            img,
+            fx: None,
+            gray: false,
+            invert: false,
+            scaled: None,
+            scale: 1.0,
+            alpha: 255,
+            topmost: true,
+            shadow: app::config().pin_shadow,
+            glow: null_mut(),
+            glow_for: (0, 0, 0),
+            zooming: false,
+            keep_at: None,
+        }
+    }
+
+    fn source(&self) -> &Dib {
+        self.fx.as_ref().unwrap_or(&self.img)
+    }
+
+    fn size(&self) -> (i32, i32) {
+        let dim = |v: i32| ((v as f64 * self.scale).round() as i32).max(1);
+        (dim(self.img.w), dim(self.img.h))
+    }
+
+    fn rebuild_fx(&mut self) {
+        self.scaled = None;
+        self.fx = None;
+        if self.gray || self.invert {
+            self.fx = self.img.crop(&self.img.bounds());
+            if let Some(d) = &mut self.fx {
+                fx::recolor(d.pixels_mut(), self.gray, self.invert);
+            }
+        }
+    }
+
+    /// The image at its on-screen size.
+    fn render(&self) -> Option<Dib> {
+        let s = self.source();
+        let (w, h) = self.size();
+        let d = Dib::new(w, h)?;
+        unsafe {
+            // Beyond 2x, hard pixel edges are more useful than blur.
+            SetStretchBltMode(d.dc, if self.scale >= 2.0 { COLORONCOLOR } else { HALFTONE });
+            SetBrushOrgEx(d.dc, 0, 0, null_mut());
+            StretchBlt(d.dc, 0, 0, w, h, s.dc, 0, 0, s.w, s.h, SRCCOPY);
+        }
+        Some(d)
+    }
+
+    fn turn(&mut self, op: Turn) -> bool {
+        let (w, h) = (self.img.w, self.img.h);
+        let (nw, nh) = if op.swaps_sides() { (h, w) } else { (w, h) };
+        let Some(mut d) = Dib::new(nw, nh) else { return false };
+        fx::turn(self.img.pixels(), w as usize, op, d.pixels_mut());
+        self.img = d;
+        self.rebuild_fx();
+        true
+    }
+}
+
+thread_local! {
+    static PINS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    static CLOSED: RefCell<Vec<Pin>> = const { RefCell::new(Vec::new()) };
+}
+
+fn all() -> Vec<HWND> {
+    PINS.with(|p| p.borrow().clone())
+}
+
+pub fn close_all() {
+    for h in all() {
+        close(h);
+    }
+}
+
+/// Applies changed border and shadow settings to the pins on screen.
+pub fn apply_config() {
+    let shadow = app::config().pin_shadow;
+    for h in all() {
+        unsafe {
+            with(h, |p| p.shadow = shadow);
+            InvalidateRect(h, null(), 0);
+            sync_glow(h);
+        }
+    }
+}
+
+/// Closes a pin but remembers it for `restore`.
+pub fn close(hwnd: HWND) {
+    unsafe {
+        let r = window_rect(hwnd);
+        with(hwnd, |p| p.keep_at = Some((r.l, r.t)));
+        DestroyWindow(hwnd);
+    }
+}
+
+/// Brings back the most recently closed pin.
+pub fn restore() -> Option<HWND> {
+    let mut p = CLOSED.with(|c| c.borrow_mut().pop())?;
+    let (x, y) = p.keep_at.take().unwrap_or_default();
+    p.rebuild_fx();
+    let hwnd = show(p, x, y)?;
+    unsafe {
+        rescue(hwnd);
+        smooth(hwnd);
+    }
+    Some(hwnd)
+}
+
+fn remember(p: Pin) {
+    CLOSED.with(|c| {
+        let mut c = c.borrow_mut();
+        c.push(Pin { fx: None, scaled: None, glow: null_mut(), glow_for: (0, 0, 0), zooming: false, ..p });
+        let pixels = |p: &Pin| p.img.w as i64 * p.img.h as i64;
+        while c.len() > 1 && (c.len() > KEEP_COUNT || c.iter().map(pixels).sum::<i64>() > KEEP_PIXELS) {
+            c.remove(0);
+        }
+    });
+}
+
+pub fn toggle_all() {
+    let v = all();
+    unsafe {
+        let show = v.iter().all(|h| IsWindowVisible(*h) == 0);
+        for h in v {
+            ShowWindow(h, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+    }
+}
+
+/// Puts the topmost pins back above other always-on-top windows, keeping the
+/// order the pins have among themselves.
+pub fn raise_all() {
+    unsafe extern "system" fn add(h: HWND, out: LPARAM) -> i32 {
+        (*(out as *mut Vec<HWND>)).push(h);
+        1
+    }
+    let pins = all();
+    if pins.is_empty() {
+        return;
+    }
+    let mut order: Vec<HWND> = Vec::new(); // topmost first
+    unsafe {
+        EnumWindows(Some(add), &mut order as *mut _ as isize);
+        for h in order.into_iter().rev().filter(|h| pins.contains(h)) {
+            if with(h, |p| p.topmost) == Some(true) {
+                SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn glow_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+pub fn register() {
+    unsafe {
+        let mut c: WNDCLASSEXW = std::mem::zeroed();
+        c.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        c.style = CS_DBLCLKS;
+        c.lpfnWndProc = Some(proc);
+        c.hInstance = GetModuleHandleW(null());
+        c.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+        let name = wide("SniparustePin");
+        c.lpszClassName = name.as_ptr();
+        RegisterClassExW(&c);
+        let name = wide("SniparusteGlow");
+        c.style = 0;
+        c.lpfnWndProc = Some(glow_proc);
+        c.lpszClassName = name.as_ptr();
+        RegisterClassExW(&c);
+    }
+}
+
+/// Shows `img` with its top-left corner at (x, y) and paints it before returning.
+pub fn create(img: Dib, x: i32, y: i32) -> Option<HWND> {
+    show(Pin::new(img), x, y)
+}
+
+fn show(pin: Pin, x: i32, y: i32) -> Option<HWND> {
+    let ((w, h), alpha, topmost) = (pin.size(), pin.alpha, pin.topmost);
+    let pin = Box::into_raw(Box::new(pin));
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | if topmost { WS_EX_TOPMOST } else { 0 },
+            wide("SniparustePin").as_ptr(),
+            wide("Sniparuste 贴图").as_ptr(),
+            WS_POPUP,
+            x,
+            y,
+            w,
+            h,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if hwnd.is_null() {
+            drop(Box::from_raw(pin));
+            return None;
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, pin as isize);
+        PINS.with(|p| p.borrow_mut().push(hwnd));
+        ImmAssociateContext(hwnd, null_mut());
+        apply_alpha(hwnd, alpha);
+        // Windows clamps new windows to the desktop size; restore the real one.
+        SetWindowPos(hwnd, if topmost { HWND_TOPMOST } else { HWND_TOP }, x, y, w, h, SWP_NOACTIVATE);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        UpdateWindow(hwnd);
+        Some(hwnd)
+    }
+}
+
+/// Borrow only for the duration of `f`; `f` must not call anything that sends
+/// messages back to this window, or the borrow would be aliased.
+unsafe fn with<T>(hwnd: HWND, f: impl FnOnce(&mut Pin) -> T) -> Option<T> {
+    let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Pin;
+    p.as_mut().map(f)
+}
+
+unsafe fn client(hwnd: HWND) -> R {
+    let mut r: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut r);
+    from_rect(&r)
+}
+
+unsafe fn window_rect(hwnd: HWND) -> R {
+    let mut r: RECT = std::mem::zeroed();
+    GetWindowRect(hwnd, &mut r);
+    from_rect(&r)
+}
+
+unsafe fn monitor_info(r: &R) -> MONITORINFO {
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(MonitorFromRect(&rect(r), MONITOR_DEFAULTTONEAREST), &mut mi);
+    mi
+}
+
+unsafe fn paint(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let c = client(hwnd);
+    if app::config().pin_border {
+        let inner = c.inflate(-1);
+        for f in inner.frame(1) {
+            fill(dc, &f, BORDER);
+        }
+        IntersectClipRect(dc, inner.l, inner.t, inner.r, inner.b);
+    }
+    with(hwnd, |p| {
+        let s = p.source();
+        if (c.w(), c.h()) == (s.w, s.h) {
+            blit(dc, &c, s, 0, 0);
+        } else if let Some(d) = p.scaled.as_ref().filter(|d| (d.w, d.h) == (c.w(), c.h())) {
+            blit(dc, &c, d, 0, 0);
+        } else {
+            SetStretchBltMode(dc, COLORONCOLOR);
+            StretchBlt(dc, 0, 0, c.w(), c.h(), s.dc, 0, 0, s.w, s.h, SRCCOPY);
+        }
+    });
+    EndPaint(hwnd, &ps);
+}
+
+/// Resizes the window to match the pin's state, with its corner at (x, y).
+unsafe fn place(hwnd: HWND, x: i32, y: i32) {
+    if let Some((w, h)) = with(hwnd, |p| p.size()) {
+        SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+unsafe fn set_scale(hwnd: HWND, scale: f64, anchor: (i32, i32)) {
+    let Some((w, h)) = with(hwnd, |p| {
+        // Keep at least a grabbable size, and avoid absurdly large windows.
+        let lo = (24.0 / p.img.w.min(p.img.h) as f64).min(1.0);
+        let hi = (16000.0 / p.img.w.max(p.img.h) as f64).clamp(1.0, 8.0);
+        p.scale = scale.clamp(lo, hi);
+        if (p.scale - 1.0).abs() < 0.03 {
+            p.scale = 1.0;
+        }
+        p.scaled = None;
+        p.zooming = true;
+        p.size()
+    }) else {
+        return;
+    };
+    let (x, y) = zoom_origin(&window_rect(hwnd), anchor, w, h);
+    place(hwnd, x, y);
+    SetTimer(hwnd, TIMER_SMOOTH, 150, None);
+}
+
+/// Finishes a size or content change: best quality picture, glow back on.
+unsafe fn smooth(hwnd: HWND) {
+    KillTimer(hwnd, TIMER_SMOOTH);
+    with(hwnd, |p| {
+        p.zooming = false;
+        p.scaled = if p.scale == 1.0 || p.scale >= 2.0 { None } else { p.render() };
+    });
+    InvalidateRect(hwnd, null(), 0);
+    sync_glow(hwnd);
+}
+
+unsafe fn apply_alpha(hwnd: HWND, a: u8) {
+    // Layered only while translucent: opaque windows are cheaper to compose.
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    let layered = WS_EX_LAYERED as isize;
+    if a < 255 {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | layered);
+        SetLayeredWindowAttributes(hwnd, 0, a, LWA_ALPHA);
+    } else if ex & layered != 0 {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !layered);
+        RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_FRAME);
+    }
+}
+
+unsafe fn set_alpha(hwnd: HWND, delta: i32) {
+    let a = with(hwnd, |p| {
+        p.alpha = (p.alpha as i32 + delta).clamp(40, 255) as u8;
+        p.alpha
+    });
+    if let Some(a) = a {
+        apply_alpha(hwnd, a);
+        sync_glow(hwnd);
+    }
+}
+
+/// Keeps the glow window right behind its pin, redrawing it only if needed.
+unsafe fn sync_glow(hwnd: HWND) {
+    let Some((glow, on, alpha, drawn)) =
+        with(hwnd, |p| (p.glow, p.shadow && !p.zooming, p.alpha, p.glow_for))
+    else {
+        return;
+    };
+    let r = window_rect(hwnd);
+    // Around a full-screen pin the glow would be off-screen anyway.
+    let mon = from_rect(&monitor_info(&r).rcMonitor);
+    let covers = r.intersect(&mon) == mon;
+    if !on || covers || IsWindowVisible(hwnd) == 0 {
+        if !glow.is_null() {
+            ShowWindow(glow, SW_HIDE);
+        }
+        return;
+    }
+    let glow = if glow.is_null() {
+        let g = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            wide("SniparusteGlow").as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if g.is_null() {
+            return;
+        }
+        with(hwnd, |p| p.glow = g);
+        g
+    } else {
+        glow
+    };
+    let d = (9.0 * scale_at((r.l, r.t))) as i32;
+    let o = r.inflate(d);
+    if drawn != (o.w(), o.h(), alpha) {
+        let Some(img) = draw_glow(o.w(), o.h(), d) else { return };
+        let size = SIZE { cx: o.w(), cy: o.h() };
+        let (at, from) = (POINT { x: o.l, y: o.t }, POINT { x: 0, y: 0 });
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        UpdateLayeredWindow(glow, null_mut(), &at, &size, img.dc, &from, 0, &blend, ULW_ALPHA);
+        with(hwnd, |p| p.glow_for = (o.w(), o.h(), alpha));
+    }
+    SetWindowPos(glow, hwnd, o.l, o.t, o.w(), o.h(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+/// A soft ring of width `d`, premultiplied, transparent in the middle.
+fn draw_glow(w: i32, h: i32, d: i32) -> Option<Dib> {
+    let mut img = Dib::new(w, h)?;
+    let at = |x: i32, y: i32| {
+        let dx = (d - x).max(x - (w - 1 - d)).max(0) as f32;
+        let dy = (d - y).max(y - (h - 1 - d)).max(0) as f32;
+        let k = (1.0 - dx.hypot(dy) / d as f32).max(0.0);
+        let a = (k * k * 170.0) as u32;
+        let ch = |s: u32| ((BORDER >> s & 0xFF) * a / 255) << s;
+        a << 24 | ch(16) | ch(8) | ch(0)
+    };
+    for (y, row) in img.pixels_mut().chunks_exact_mut(w as usize).enumerate() {
+        let y = y as i32;
+        if y < d || y >= h - d {
+            row.iter_mut().enumerate().for_each(|(x, p)| *p = at(x as i32, y));
+        } else {
+            for x in (0..d).chain(w - d..w) {
+                row[x as usize] = at(x, y);
+            }
+        }
+    }
+    Some(img)
+}
+
+unsafe fn turn(hwnd: HWND, op: Turn) {
+    let r = window_rect(hwnd);
+    let Some((true, (w, h))) = with(hwnd, |p| (p.turn(op), p.size())) else {
+        return;
+    };
+    place(hwnd, r.l + (r.w() - w) / 2, r.t + (r.h() - h) / 2);
+    smooth(hwnd);
+}
+
+unsafe fn copy(hwnd: HWND) {
+    // The clipboard may send messages to this window, so hold no borrow then.
+    let own = with(hwnd, |p| p.source().crop(&p.source().bounds())).flatten();
+    if own.is_some_and(|d| !export::copy_image(hwnd, &d)) {
+        app::notify("复制失败", "剪贴板正被其他程序占用，请重试。");
+    }
+}
+
+unsafe fn save_as(hwnd: HWND) {
+    if let Some(path) = dialog::save_png(hwnd) {
+        with(hwnd, |p| export::save_as(p.source(), path, app::save_done));
+    }
+}
+
+const COPY: usize = 1;
+const SAVE: usize = 2;
+const SAVE_AS: usize = 3;
+const TOPMOST: usize = 4;
+const CLOSE: usize = 5;
+const LEFT: usize = 10;
+const RIGHT: usize = 11;
+const FLIP_H: usize = 12;
+const FLIP_V: usize = 13;
+const GRAY: usize = 14;
+const INVERT: usize = 15;
+
+unsafe fn item(m: HMENU, id: usize, s: &str, flags: u32) {
+    AppendMenuW(m, MF_STRING | flags, id, wide(s).as_ptr());
+}
+
+/// Kept short on purpose; zoom, opacity and the rest live on mouse and keys.
+unsafe fn build_menu(hwnd: HWND) -> Option<HMENU> {
+    let (gray, invert, topmost) = with(hwnd, |p| (p.gray, p.invert, p.topmost))?;
+    let check = |on: bool| if on { MF_CHECKED } else { 0 };
+    let e = CreatePopupMenu();
+    item(e, LEFT, "向左旋转", 0);
+    item(e, RIGHT, "向右旋转", 0);
+    item(e, FLIP_H, "水平翻转", 0);
+    item(e, FLIP_V, "垂直翻转", 0);
+    item(e, GRAY, "灰度", check(gray));
+    item(e, INVERT, "反色", check(invert));
+    let m = CreatePopupMenu();
+    item(m, COPY, "复制\tCtrl+C", 0);
+    item(m, SAVE, "保存\tCtrl+S", 0);
+    item(m, SAVE_AS, "另存为...\tCtrl+Shift+S", 0);
+    AppendMenuW(m, MF_SEPARATOR, 0, null());
+    item(m, TOPMOST, "保持最上", check(topmost));
+    item(m, e as usize, "图像处理", MF_POPUP);
+    AppendMenuW(m, MF_SEPARATOR, 0, null());
+    item(m, CLOSE, "关闭\tEsc", 0);
+    Some(m)
+}
+
+unsafe fn command(hwnd: HWND, id: usize) {
+    match id {
+        COPY => copy(hwnd),
+        SAVE => {
+            with(hwnd, |p| export::save(p.source(), app::config().save_dir(), app::save_done));
+        }
+        SAVE_AS => save_as(hwnd),
+        TOPMOST => {
+            if let Some(on) = with(hwnd, |p| {
+                p.topmost = !p.topmost;
+                p.topmost
+            }) {
+                let z = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                SetWindowPos(hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        CLOSE => close(hwnd),
+        LEFT => turn(hwnd, Turn::Left),
+        RIGHT => turn(hwnd, Turn::Right),
+        FLIP_H => turn(hwnd, Turn::FlipH),
+        FLIP_V => turn(hwnd, Turn::FlipV),
+        GRAY | INVERT => {
+            with(hwnd, |p| {
+                if id == GRAY {
+                    p.gray = !p.gray;
+                } else {
+                    p.invert = !p.invert;
+                }
+                p.rebuild_fx();
+            });
+            smooth(hwnd);
+        }
+        _ => {}
+    }
+}
+
+unsafe fn menu(hwnd: HWND) {
+    let Some(m) = build_menu(hwnd) else { return };
+    let p = cursor();
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.0, p.1, 0, hwnd, null());
+    DestroyMenu(m); // also destroys the submenu
+    command(hwnd, cmd as usize);
+}
+
+/// Monitors come and go when a remote client reconnects; keep pins reachable.
+unsafe fn rescue(hwnd: HWND) {
+    let r = window_rect(hwnd);
+    if MonitorFromRect(&rect(&r), MONITOR_DEFAULTTONULL).is_null() {
+        let n = r.shift_into(&from_rect(&monitor_info(&r).rcWork));
+        SetWindowPos(hwnd, null_mut(), n.l, n.t, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+unsafe fn key(hwnd: HWND, vk: u16) {
+    let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+    let shift = GetKeyState(VK_SHIFT as i32) < 0;
+    match vk {
+        // Shift+Esc closes for good, without keeping it for restoring.
+        VK_ESCAPE if shift => {
+            DestroyWindow(hwnd);
+        }
+        VK_ESCAPE => command(hwnd, CLOSE),
+        0x43 if ctrl => command(hwnd, COPY),
+        0x53 if ctrl => command(hwnd, if shift { SAVE_AS } else { SAVE }),
+        0x31 => set_scale(hwnd, 1.0, gdi::cursor()),
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => paint(hwnd),
+        WM_ERASEBKGND => return 1,
+        // Covers moving, sizing, stacking, showing and hiding.
+        WM_WINDOWPOSCHANGED => sync_glow(hwnd),
+        WM_LBUTTONDOWN => {
+            ReleaseCapture();
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, GetMessagePos() as isize);
+        }
+        WM_LBUTTONDBLCLK => close(hwnd),
+        WM_RBUTTONUP => menu(hwnd),
+        WM_MOUSEWHEEL => {
+            let up = (wp >> 16) as u16 as i16 > 0;
+            if wp & 0x0008 != 0 {
+                set_alpha(hwnd, if up { 20 } else { -20 });
+            } else if let Some(s) = with(hwnd, |p| p.scale) {
+                set_scale(hwnd, if up { s * 1.1 } else { s / 1.1 }, gdi::cursor());
+            }
+        }
+        WM_TIMER if wp == TIMER_SMOOTH => smooth(hwnd),
+        WM_KEYDOWN => key(hwnd, wp as u16),
+        WM_DISPLAYCHANGE => rescue(hwnd),
+        // Pins stay pixel exact, so ignore the size Windows suggests.
+        WM_DPICHANGED => {}
+        WM_NCDESTROY => {
+            PINS.with(|p| p.borrow_mut().retain(|h| *h != hwnd));
+            let p = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Pin;
+            if !p.is_null() {
+                let p = *Box::from_raw(p);
+                if !p.glow.is_null() {
+                    DestroyWindow(p.glow);
+                }
+                if p.keep_at.is_some() {
+                    remember(p);
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+/// Drives the menu commands on a real window; used by `--selftest`.
+pub fn exercise(img: Dib, at: (i32, i32)) -> String {
+    let (w, h) = (img.w, img.h);
+    let Some(hwnd) = create(img, at.0, at.1) else { return "pin menu: no window".into() };
+    let mut bad = Vec::new();
+    let size = || unsafe {
+        let r = window_rect(hwnd);
+        (r.w(), r.h())
+    };
+    let mut check = |name: &str, ok: bool| {
+        if !ok {
+            bad.push(name.to_string());
+        }
+    };
+    unsafe {
+        let first = with(hwnd, |p| p.source().pixels().to_vec()).unwrap_or_default();
+        let same = |v: &[u32]| with(hwnd, |p| p.source().pixels() == v) == Some(true);
+        command(hwnd, RIGHT);
+        check("rotate swaps size", size() == (h, w));
+        command(hwnd, LEFT);
+        check("rotate back", size() == (w, h) && same(&first));
+        command(hwnd, INVERT);
+        check("invert changes", !same(&first));
+        command(hwnd, INVERT);
+        check("invert is a toggle", same(&first));
+        command(hwnd, GRAY);
+        set_scale(hwnd, 0.5, at);
+        smooth(hwnd);
+        let half = (((w as f64) / 2.0).round() as i32, ((h as f64) / 2.0).round() as i32);
+        check("zoom 50%", size() == half);
+        check("source stays full size", with(hwnd, |p| (p.source().w, p.source().h)) == Some((w, h)));
+        command(hwnd, TOPMOST);
+        let ex = || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST;
+        check("topmost off", ex() == 0);
+        command(hwnd, TOPMOST);
+        check("topmost on", ex() != 0);
+        let glow = with(hwnd, |p| p.glow).unwrap_or(null_mut());
+        check("glow shown", IsWindowVisible(glow) != 0);
+        check("glow is behind", GetWindow(hwnd, GW_HWNDNEXT) == glow);
+        with(hwnd, |p| p.shadow = false);
+        sync_glow(hwnd);
+        check("glow off", IsWindowVisible(glow) == 0);
+        if let Some(m) = build_menu(hwnd) {
+            check("menu items", GetMenuItemCount(m) == 8);
+            DestroyMenu(m);
+        }
+        command(hwnd, CLOSE);
+        check("closed", IsWindow(hwnd) == 0 && IsWindow(glow) == 0);
+        match restore() {
+            Some(h2) => {
+                let r = window_rect(h2);
+                check("restored state", (r.w(), r.h()) == half && with(h2, |p| p.gray) == Some(true));
+                DestroyWindow(h2);
+            }
+            None => check("restore", false),
+        }
+        check("destroy is final", restore().is_none());
+    }
+    if bad.is_empty() {
+        "pin menu: all checks ok".into()
+    } else {
+        format!("pin menu: FAILED {bad:?}")
+    }
+}

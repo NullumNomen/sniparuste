@@ -1,0 +1,404 @@
+//! Hidden main window: hotkeys, tray icon and menu.
+
+use crate::config::{self, parse_hotkey, Config, Dim};
+use crate::gdi::*;
+use crate::{export, log, overlay, pin, settings};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT};
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const WM_TRAY: u32 = WM_APP + 1;
+const HK_SNIP: i32 = 1;
+const HK_PIN: i32 = 2;
+const HK_PROBE: i32 = 3;
+const TIMER_SNIP: usize = 1;
+
+static CONFIG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
+static MAIN: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+pub fn config() -> Arc<Config> {
+    let c = CONFIG.read().ok().and_then(|c| c.clone());
+    c.unwrap_or_default()
+}
+
+fn set_config(c: Config) {
+    if let Ok(mut slot) = CONFIG.write() {
+        *slot = Some(Arc::new(c));
+    }
+}
+
+/// Registers the hotkeys of `c` and returns those that did not work.
+pub fn try_hotkeys(c: &Config) -> Vec<String> {
+    suspend_hotkeys();
+    let mut failed = Vec::new();
+    for (id, key) in [(HK_SNIP, &c.snip_hotkey), (HK_PIN, &c.pin_hotkey)] {
+        let ok = parse_hotkey(key)
+            .is_some_and(|(m, k)| unsafe { RegisterHotKey(main_window(), id, m | MOD_NOREPEAT, k) != 0 });
+        if !ok {
+            failed.push(key.clone());
+        }
+    }
+    failed
+}
+
+/// Whether no other program holds this hotkey.
+pub fn hotkey_is_free(mods: u32, key: u32) -> bool {
+    unsafe {
+        let ok = RegisterHotKey(main_window(), HK_PROBE, mods | MOD_NOREPEAT, key) != 0;
+        if ok {
+            UnregisterHotKey(main_window(), HK_PROBE);
+        }
+        ok
+    }
+}
+
+pub fn suspend_hotkeys() {
+    unsafe {
+        UnregisterHotKey(main_window(), HK_SNIP);
+        UnregisterHotKey(main_window(), HK_PIN);
+    }
+}
+
+pub fn resume_hotkeys() {
+    let failed = try_hotkeys(&config());
+    if !failed.is_empty() {
+        let s = format!("热键 {} 无效或已被占用，可在托盘菜单的“设置”里更换。", failed.join("、"));
+        log::write(&s);
+        notify("Sniparuste", &s);
+    }
+}
+
+pub fn apply_config(c: Config) {
+    set_config(c);
+    pin::apply_config();
+    unsafe {
+        let mut d = tray_data();
+        d.uFlags = NIF_TIP;
+        set_text(&mut d.szTip, &tip());
+        Shell_NotifyIconW(NIM_MODIFY, &d);
+    }
+}
+
+fn tip() -> String {
+    format!("Sniparuste  截图 {}", config().snip_hotkey)
+}
+
+fn main_window() -> HWND {
+    MAIN.load(Ordering::Relaxed) as HWND
+}
+
+fn set_text(dst: &mut [u16], s: &str) {
+    let n = dst.len() - 1;
+    for (d, c) in dst[..n].iter_mut().zip(s.encode_utf16()) {
+        *d = c;
+    }
+}
+
+unsafe fn tray_data() -> NOTIFYICONDATAW {
+    let mut d: NOTIFYICONDATAW = std::mem::zeroed();
+    d.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    d.hWnd = main_window();
+    d.uID = 1;
+    d
+}
+
+/// Tray balloon. Safe to call from worker threads.
+pub fn notify(title: &str, body: &str) {
+    if main_window().is_null() {
+        return;
+    }
+    unsafe {
+        let mut d = tray_data();
+        d.uFlags = NIF_INFO;
+        d.dwInfoFlags = NIIF_INFO;
+        set_text(&mut d.szInfoTitle, title);
+        set_text(&mut d.szInfo, body);
+        Shell_NotifyIconW(NIM_MODIFY, &d);
+    }
+}
+
+pub fn save_done(r: Result<PathBuf, String>) {
+    match r {
+        Ok(p) => notify("已保存", &p.display().to_string()),
+        Err(e) => notify("保存失败", &e),
+    }
+}
+
+/// Icon resource ids from app.rc.
+const ICON_APP: u16 = 1;
+const ICON_TRAY_DARK: u16 = 2;
+const ICON_TRAY_LIGHT: u16 = 3;
+
+/// Shared icons are cached by Windows and need no cleanup.
+unsafe fn icon(id: u16, size: i32) -> HICON {
+    LoadImageW(GetModuleHandleW(null()), id as usize as *const u16, IMAGE_ICON, size, size, LR_SHARED) as HICON
+}
+
+pub fn window_icons() -> (HICON, HICON) {
+    unsafe { (icon(ICON_APP, GetSystemMetrics(SM_CXICON)), icon(ICON_APP, GetSystemMetrics(SM_CXSMICON))) }
+}
+
+/// Matches the taskbar, which is dark unless Windows says otherwise.
+pub fn tray_icon() -> HICON {
+    let (mut light, mut size) = (0u32, 4u32);
+    unsafe {
+        let found = RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize").as_ptr(),
+            wide("SystemUsesLightTheme").as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            &mut light as *mut u32 as _,
+            &mut size,
+        ) == 0;
+        let id = if found && light != 0 { ICON_TRAY_LIGHT } else { ICON_TRAY_DARK };
+        icon(id, GetSystemMetrics(SM_CXSMICON))
+    }
+}
+
+unsafe fn add_tray() {
+    let mut d = tray_data();
+    d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    d.uCallbackMessage = WM_TRAY;
+    d.hIcon = tray_icon();
+    set_text(&mut d.szTip, &tip());
+    Shell_NotifyIconW(NIM_ADD, &d);
+}
+
+/// Only another always-on-top window can cover a pin, and it does so when it is
+/// activated. Reacting to that event avoids any polling.
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+    let topmost = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+    if topmost && !overlay::is_open() && !menu_is_open() {
+        pin::raise_all();
+    }
+}
+
+/// Raising pins now would put them over our own menu: invisible, yet still
+/// holding the mouse, which looks like a frozen program.
+unsafe fn menu_is_open() -> bool {
+    let mut g: GUITHREADINFO = std::mem::zeroed();
+    g.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    let busy = GUI_INMENUMODE | GUI_POPUPMENUMODE;
+    GetGUIThreadInfo(GetCurrentThreadId(), &mut g) != 0 && g.flags & busy != 0
+}
+
+fn snip() {
+
+    let dim = match config().dim {
+        Dim::Always => true,
+        Dim::Never => false,
+    };
+    overlay::start(dim);
+}
+
+fn pin_clipboard() {
+    if overlay::is_open() {
+        return;
+    }
+    match export::paste_image(main_window()) {
+        Some(img) => {
+            let p = cursor();
+            if pin::create(img, p.0, p.1).is_none() {
+                notify("贴图失败", "无法创建贴图窗口。");
+            }
+        }
+        None => notify("没有可贴的图片", "剪贴板里没有图片。"),
+    }
+}
+
+unsafe fn shell_open(p: &Path) {
+    let file = wide(&p.display().to_string());
+    ShellExecuteW(null_mut(), wide("open").as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL);
+}
+
+unsafe fn menu(hwnd: HWND) {
+    if menu_is_open() {
+        EndMenu(); // a second right click: close the menu instead of nesting
+        return;
+    }
+    let m = CreatePopupMenu();
+    let c = config();
+    for (id, s) in [
+        (1usize, format!("截图\t{}", c.snip_hotkey)),
+        (2, format!("贴出剪贴板图片\t{}", c.pin_hotkey)),
+        (0, String::new()),
+        (3, "显示/隐藏全部贴图".into()),
+        (4, "关闭全部贴图".into()),
+        (9, "恢复刚关闭的贴图".into()),
+        (0, String::new()),
+        (5, "打开保存目录".into()),
+        (6, "设置...".into()),
+        (7, "查看日志".into()),
+        (0, String::new()),
+        (8, "退出".into()),
+    ] {
+        AppendMenuW(m, if id == 0 { MF_SEPARATOR } else { MF_STRING }, id, wide(&s).as_ptr());
+    }
+    let p = cursor();
+    SetForegroundWindow(hwnd); // otherwise the menu would not close on click-away
+    if GetForegroundWindow() != hwnd {
+        log::write("tray menu: could not take the foreground");
+    }
+    SetLastError(0);
+    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.0, p.1, 0, hwnd, null());
+    if cmd == 0 {
+        let e = GetLastError();
+        if e != 0 {
+            log::write(&format!("tray menu closed, error {e}"));
+        }
+    }
+    DestroyMenu(m);
+    // Documented requirement for tray menus: without this message the next
+    // menu may close at once or refuse to close.
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    pin::raise_all(); // postponed while the menu was open
+    if cmd != 0 {
+        // Run it only after the menu has been taken down completely.
+        PostMessageW(hwnd, WM_COMMAND, cmd as usize, 0);
+    }
+}
+
+unsafe fn command(hwnd: HWND, id: usize) {
+    let t = Instant::now();
+    match id {
+        // Give the menu time to fade so it is not in the picture.
+        1 => {
+            SetTimer(hwnd, TIMER_SNIP, 200, None);
+        }
+        2 => pin_clipboard(),
+        3 => pin::toggle_all(),
+        4 => pin::close_all(),
+        9 => {
+            if pin::restore().is_none() {
+                notify("没有可恢复的贴图", "最近没有关闭过贴图。");
+            }
+        }
+        5 => {
+            let d = config().save_dir();
+            let _ = std::fs::create_dir_all(&d);
+            shell_open(&d);
+        }
+        6 => {
+            settings::open();
+        }
+        7 => shell_open(&config::log_path()),
+        8 => {
+            DestroyWindow(hwnd);
+        }
+        _ => {}
+    }
+    let ms = t.elapsed().as_millis();
+    if ms > 200 {
+        log::write(&format!("tray command {id} was slow: {ms}ms"));
+    }
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_HOTKEY if wp as i32 == HK_SNIP => snip(),
+        WM_HOTKEY if wp as i32 == HK_PIN => pin_clipboard(),
+        WM_TIMER if wp == TIMER_SNIP => {
+            KillTimer(hwnd, TIMER_SNIP);
+            snip();
+        }
+        WM_COMMAND => command(hwnd, wp & 0xFFFF),
+        WM_TRAY => match lp as u32 {
+            WM_LBUTTONUP => snip(),
+            WM_RBUTTONUP => menu(hwnd),
+            _ => {}
+        },
+        WM_DISPLAYCHANGE => {
+            log::write(&format!("display changed, desktop is now {:?}", virtual_screen()));
+        }
+        // Sent, among other things, when the light or dark theme is chosen.
+        WM_SETTINGCHANGE => {
+            let mut d = tray_data();
+            d.uFlags = NIF_ICON;
+            d.hIcon = tray_icon();
+            Shell_NotifyIconW(NIM_MODIFY, &d);
+        }
+        WM_DESTROY => {
+            Shell_NotifyIconW(NIM_DELETE, &tray_data());
+            PostQuitMessage(0);
+        }
+        // Explorer restarted, so the tray icon has to be added again.
+        _ if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => add_tray(),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+pub fn run() {
+    let (cfg, warning) = Config::load();
+    set_config(cfg);
+    unsafe {
+        let class = wide("SniparusteMain");
+        let mut c: WNDCLASSEXW = std::mem::zeroed();
+        c.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        c.lpfnWndProc = Some(proc);
+        c.hInstance = GetModuleHandleW(null());
+        c.lpszClassName = class.as_ptr();
+        RegisterClassExW(&c);
+        // A hidden top-level window: message-only windows miss broadcasts.
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            wide("Sniparuste").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            c.hInstance,
+            null(),
+        );
+        if hwnd.is_null() {
+            log::write("main window creation failed");
+            return;
+        }
+        MAIN.store(hwnd as isize, Ordering::Relaxed);
+        TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
+        add_tray();
+
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+
+        if let Some(w) = warning {
+            log::write(&w);
+            notify("Sniparuste", &w);
+        }
+        resume_hotkeys();
+        log::write(&format!("started, desktop {:?}", virtual_screen()));
+
+        let mut m: MSG = std::mem::zeroed();
+        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            if !settings::dialog_message(&m) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+    }
+    export::wait_for_saves();
+    log::write("exited");
+}
