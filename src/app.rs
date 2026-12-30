@@ -230,20 +230,24 @@ fn point(lp: LPARAM) -> (i32, i32) {
     (lp as u16 as i16 as i32, (lp >> 16) as u16 as i16 as i32)
 }
 
+/// Pins what is on the clipboard. Once that is done, the same key goes back
+/// through the pins closed before.
 fn pin_clipboard() {
     if overlay::is_open() {
         return;
     }
-    if pin::point_out_current() {
-        return;
-    }
-    match export::paste_image(main_window()) {
-        Some(img) => {
-            if pin::from_clipboard(img, cursor()).is_none() {
+    if !pin::has_clipboard() {
+        let at = cursor();
+        let text = || export::text_picture(&export::paste_text(main_window())?, scale_at(at));
+        if let Some(img) = export::paste_image(main_window()).or_else(text) {
+            if pin::from_clipboard(img, at).is_none() {
                 notify(tr("贴图失败", "Could not pin"), tr("无法创建贴图窗口。", "The pin window could not be created."));
             }
+            return;
         }
-        None => notify(tr("没有可贴的图片", "Nothing to pin"), tr("剪贴板里没有图片。", "There is no image on the clipboard.")),
+    }
+    if pin::restore().is_none() && !pin::point_out_current() {
+        notify(tr("没有可贴的内容", "Nothing to pin"), tr("剪贴板里没有图片或文字。", "There is no image or text on the clipboard."));
     }
 }
 
@@ -262,7 +266,7 @@ unsafe fn menu(hwnd: HWND) {
     for (id, s) in [
         (1usize, trf!("截图\t{}", "Take screenshot\t{}", c.snip_hotkey)),
         (10, trf!("截图并贴图\t{}", "Snip and pin\t{}", c.snip_pin_hotkey)),
-        (2, trf!("贴出剪贴板图片\t{}", "Pin clipboard image\t{}", c.pin_hotkey)),
+        (2, trf!("贴出剪贴板内容\t{}", "Pin clipboard\t{}", c.pin_hotkey)),
         (0, String::new()),
         (3, tr("显示/隐藏全部贴图", "Show/hide all pins").into()),
         (4, tr("关闭全部贴图", "Close all pins").into()),

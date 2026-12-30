@@ -1,6 +1,6 @@
 //! Clipboard access and PNG saving.
 
-use crate::gdi::Dib;
+use crate::gdi::{fill, rgb, Dib, Font};
 use crate::lang::tr;
 use crate::log;
 use std::io::{BufWriter, Write};
@@ -9,7 +9,7 @@ use std::ptr::null_mut;
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{GlobalFree, HWND};
+use windows_sys::Win32::Foundation::{GlobalFree, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::Memory::*;
@@ -98,6 +98,64 @@ pub fn paste_image(owner: HWND) -> Option<Dib> {
         let img = load_bitmap(GetClipboardData(CF_BITMAP) as HBITMAP);
         CloseClipboard();
         img
+    }
+}
+
+/// The text on the clipboard, without blank lines around it.
+pub fn paste_text(owner: HWND) -> Option<String> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 || !open(owner) {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        let mut s = None;
+        if !h.is_null() {
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                let all = std::slice::from_raw_parts(p, GlobalSize(h) / 2);
+                let end = all.iter().take(MAX_TEXT + 1).position(|c| *c == 0).unwrap_or(all.len().min(MAX_TEXT));
+                s = Some(String::from_utf16_lossy(&all[..end]));
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        s.as_deref().and_then(tidy)
+    }
+}
+
+/// More than this cannot be read in a pin anyway.
+const MAX_TEXT: usize = 20_000;
+
+/// Keeps the indentation of the first line. None if nothing is visible.
+fn tidy(s: &str) -> Option<String> {
+    let s = s.trim_end();
+    let first = s.find(|c: char| !c.is_whitespace())?;
+    let start = s[..first].rfind('\n').map_or(0, |n| n + 1);
+    Some(s[start..].to_string())
+}
+
+/// Text as a picture, like a note: dark on white, long lines wrapped.
+pub fn text_picture(s: &str, scale: f32) -> Option<Dib> {
+    let px = |v: f32| (v * scale).round() as i32;
+    let (font, pad) = (Font::smooth(px(15.0)), px(12.0));
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    let flags = DT_NOPREFIX | DT_EXPANDTABS | DT_WORDBREAK | DT_EDITCONTROL;
+    unsafe {
+        let mut r = RECT { left: 0, top: 0, right: px(720.0), bottom: 0 };
+        let dc = CreateCompatibleDC(null_mut());
+        let old = SelectObject(dc, font.0);
+        DrawTextW(dc, w.as_mut_ptr(), w.len() as i32, &mut r, flags | DT_CALCRECT);
+        SelectObject(dc, old);
+        DeleteDC(dc);
+        let d = Dib::new(r.right + 2 * pad, r.bottom.min(px(4000.0)) + 2 * pad)?;
+        fill(d.dc, &d.bounds(), 0xFFFFFF);
+        let old = SelectObject(d.dc, font.0);
+        SetBkMode(d.dc, TRANSPARENT as _);
+        SetTextColor(d.dc, rgb(0x1C1C1E));
+        let mut r = RECT { left: pad, top: pad, right: d.w - pad, bottom: d.h - pad };
+        DrawTextW(d.dc, w.as_mut_ptr(), w.len() as i32, &mut r, flags);
+        SelectObject(d.dc, old);
+        Some(d)
     }
 }
 
@@ -217,6 +275,20 @@ mod tests {
         assert_eq!(v.len(), 40 + 16);
         assert_eq!(&v[40..46], &[0x99, 0x88, 0x77, 0xCC, 0xBB, 0xAA]);
         assert_eq!(&v[48..54], &[0x33, 0x22, 0x11, 0x66, 0x55, 0x44]);
+    }
+
+    #[test]
+    fn text_becomes_a_picture() {
+        assert_eq!(tidy("\r\n  \r\n    a\r\n  b \r\n\r\n").as_deref(), Some("    a\r\n  b"));
+        assert_eq!((tidy(" \r\n\t"), tidy("")), (None, None));
+        let size = |s: &str| text_picture(s, 1.0).map(|d| (d.w, d.h)).unwrap();
+        let (one, two) = (size("abc"), size("abc\r\nabc"));
+        assert!(one.0 == two.0 && one.1 < two.1);
+        let long = size(&"x".repeat(5000));
+        assert!(long.0 <= 744 && long.1 > 10 * one.1, "{long:?}");
+        assert!(size(&"a\n".repeat(10_000)).1 <= 4024);
+        let d = text_picture("&a 中文", 1.0).unwrap();
+        assert!(d.pixels().iter().any(|p| p & 0xFF_FFFF == 0x1C1C1E));
     }
 
     #[test]

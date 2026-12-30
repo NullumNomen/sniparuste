@@ -62,7 +62,7 @@ All global hotkeys can be changed in **Settings** (**设置** in Chinese) from t
 | :-- | :-- |
 | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>A</kbd> | Take a screenshot |
 | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>S</kbd> | Snip, pin and copy at once: select an area or click a window |
-| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>V</kbd> | Pin the image on the clipboard. If it is pinned already, that pin blinks |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>V</kbd> | Pin the image or text on the clipboard. Press again to bring back closed pins, the last one first (up to 10) |
 | Hold <kbd>Win</kbd> and drag | Pin and copy the area (<kbd>Esc</kbd> cancels) |
 | Hold <kbd>Win</kbd> and click | Pin and copy the window under the cursor |
 

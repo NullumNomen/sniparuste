@@ -60,6 +60,7 @@ struct Pin {
 /// out as the only owner of the pixels.
 struct Closed {
     state: State,
+    clip: u32,
     pixels: i64,
     png: JoinHandle<Vec<u8>>,
 }
@@ -182,11 +183,20 @@ pub fn close(hwnd: HWND) {
 
 /// Brings back the most recently closed pin.
 pub fn restore() -> Option<HWND> {
-    let c = CLOSED.with(|c| c.borrow_mut().pop())?;
-    let t = Instant::now();
-    let img = session::read_png(&mut &c.png.join().ok()?[..]).ok()?.to_dib()?;
-    log::write(&format!("restore {}x{} unpacked in {:.1}ms", img.w, img.h, t.elapsed().as_secs_f64() * 1e3));
-    revive(img, c.state)
+    loop {
+        let c = CLOSED.with(|c| c.borrow_mut().pop())?;
+        let t = Instant::now();
+        let img = session::read_png(&mut &c.png.join().ok()?[..]).ok()?.to_dib()?;
+        log::write(&format!("restore {}x{} unpacked in {:.1}ms", img.w, img.h, t.elapsed().as_secs_f64() * 1e3));
+        // It may have been pinned again since.
+        if find(|p| same(&p.img, &img)).is_none() {
+            let hwnd = revive(img, c.state)?;
+            unsafe {
+                with(hwnd, |p| p.clip = c.clip);
+            }
+            return Some(hwnd);
+        }
+    }
 }
 
 unsafe fn state(h: HWND) -> Option<State> {
@@ -234,7 +244,7 @@ pub fn revive(img: Dib, s: State) -> Option<HWND> {
     Some(hwnd)
 }
 
-fn remember(img: Dib, state: State) {
+fn remember(img: Dib, state: State, clip: u32) {
     let (px, pixels) = (Pixels::of(&img), img.w as i64 * img.h as i64);
     drop(img);
     let png = std::thread::spawn(move || {
@@ -245,7 +255,7 @@ fn remember(img: Dib, state: State) {
     });
     CLOSED.with(|c| {
         let mut c = c.borrow_mut();
-        c.push(Closed { state, pixels, png });
+        c.push(Closed { state, clip, pixels, png });
         while c.len() > 1 && (c.len() > KEEP_COUNT || c.iter().map(|p| p.pixels).sum::<i64>() > KEEP_PIXELS) {
             c.remove(0);
         }
@@ -320,19 +330,32 @@ pub fn create(img: Dib, x: i32, y: i32) -> Option<HWND> {
     show(Pin::new(img), x, y)
 }
 
+fn same(a: &Dib, b: &Dib) -> bool {
+    // The highest byte has no meaning.
+    (a.w, a.h) == (b.w, b.h) && a.pixels().iter().zip(b.pixels()).all(|(a, b)| (a ^ b) & 0xFF_FFFF == 0)
+}
+
+/// Whether what is on the clipboard now has a pin, open or closed.
+pub fn has_clipboard() -> bool {
+    let now = unsafe { GetClipboardSequenceNumber() };
+    let closed = || CLOSED.with(|c| c.borrow().iter().any(|c| c.clip == now));
+    now != 0 && (find(|p| p.clip == now).is_some() || closed())
+}
+
 /// Pins a picture from the clipboard, unless it is on screen already.
 pub fn from_clipboard(img: Dib, at: (i32, i32)) -> Option<HWND> {
-    let same = |p: &Pin| {
-        (p.img.w, p.img.h) == (img.w, img.h)
-            // The highest byte has no meaning.
-            && p.img.pixels().iter().zip(img.pixels()).all(|(a, b)| (a ^ b) & 0xFF_FFFF == 0)
-    };
-    let hwnd = match find(same) {
+    let hwnd = match find(|p| same(&p.img, &img)) {
         Some(h) => {
             point_out(h);
             h
         }
-        None => create(img, at.0, at.1)?,
+        None => {
+            // All of it on the monitor, if it fits.
+            let r = R::new(at.0, at.1, at.0 + img.w, at.1 + img.h);
+            let near = R::new(at.0, at.1, at.0 + 1, at.1 + 1);
+            let r = r.shift_into(&from_rect(&unsafe { monitor_info(&near) }.rcMonitor));
+            create(img, r.l, r.t)?
+        }
     };
     unsafe {
         with(hwnd, |p| p.clip = GetClipboardSequenceNumber());
@@ -875,7 +898,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     DestroyWindow(g);
                 }
                 if let Some(s) = p.keep {
-                    remember(p.img, s);
+                    remember(p.img, s, p.clip);
                 }
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
