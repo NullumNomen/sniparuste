@@ -22,11 +22,17 @@ pub const WM_CANCEL: u32 = WM_APP + 5;
 /// Sent to the hook thread itself.
 const ARM: u32 = WM_APP + 10;
 const DISARM: u32 = WM_APP + 11;
-const MASK: u32 = WM_APP + 12;
+/// Release the modifier, given in wparam, without opening the Start menu.
+const RELEASE: u32 = WM_APP + 12;
 
 /// An unassigned key: programs ignore it, but Windows then no longer takes the
-/// modifier for a single key press that opens the Start menu.
+/// modifier for a single key press that opens the Start menu. It has to come
+/// right before the release, because a held key keeps repeating and every
+/// repeat counts as a new press.
 const NO_KEY: u16 = 0xE8;
+
+/// Holding Win longer than this (ms) was meant for a drag, not for the Start menu.
+const LONG: u32 = 400;
 
 const NONE: u32 = 0;
 const DRAG: u32 = 1;
@@ -38,6 +44,12 @@ static MAIN: AtomicIsize = AtomicIsize::new(0);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static HELD: AtomicBool = AtomicBool::new(false);
 static STATE: AtomicU32 = AtomicU32::new(NONE);
+/// When the modifier went down.
+static SINCE: AtomicU32 = AtomicU32::new(0);
+/// It was used for a drag.
+static USED: AtomicBool = AtomicBool::new(false);
+/// Another key was pressed with it, so Windows sees a normal shortcut.
+static CHORD: AtomicBool = AtomicBool::new(false);
 
 /// Watches for `key`, a RegisterHotKey modifier bit; 0 turns the feature off.
 pub fn apply(main: HWND, key: u32) {
@@ -76,14 +88,19 @@ unsafe fn watch(ready: mpsc::Sender<u32>) {
                 UnhookWindowsHookEx(mouse);
                 mouse = null_mut();
             }
-            MASK => {
-                let mut i: [INPUT; 2] = std::mem::zeroed();
-                for (i, flags) in i.iter_mut().zip([0, KEYEVENTF_KEYUP]) {
+            RELEASE => {
+                let vk = m.wParam as u16;
+                let extended = if m.lParam != 0 { KEYEVENTF_EXTENDEDKEY } else { 0 };
+                let mut i: [INPUT; 3] = std::mem::zeroed();
+                let keys = [(NO_KEY, 0), (NO_KEY, KEYEVENTF_KEYUP), (vk, KEYEVENTF_KEYUP | extended)];
+                for (i, (vk, flags)) in i.iter_mut().zip(keys) {
                     i.r#type = INPUT_KEYBOARD;
-                    i.Anonymous.ki.wVk = NO_KEY;
+                    i.Anonymous.ki.wVk = vk;
                     i.Anonymous.ki.dwFlags = flags;
                 }
-                SendInput(2, i.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+                if SendInput(3, i.as_ptr(), std::mem::size_of::<INPUT>() as i32) != 3 {
+                    log::write("super key: release was blocked");
+                }
             }
             _ => {}
         }
@@ -123,16 +140,33 @@ unsafe fn held() -> u32 {
 
 unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
-        let vk = (*(lp as *const KBDLLHOOKSTRUCT)).vkCode as u16;
+        let k = &*(lp as *const KBDLLHOOKSTRUCT);
+        let vk = k.vkCode as u16;
         let down = matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         if bit(vk) != 0 && bit(vk) == KEY.load(Relaxed) {
             if HELD.swap(down, Relaxed) != down {
                 tell_self(if down { ARM } else { DISARM });
+                if down {
+                    SINCE.store(k.time, Relaxed);
+                    USED.store(false, Relaxed);
+                    CHORD.store(false, Relaxed);
+                } else {
+                    let long = bit(vk) == 8 && k.time.wrapping_sub(SINCE.load(Relaxed)) > LONG;
+                    if USED.load(Relaxed) || long && !CHORD.load(Relaxed) {
+                        // Hold this release back and send it after the mask.
+                        let extended = (k.flags & LLKHF_EXTENDED != 0) as LPARAM;
+                        if PostThreadMessageW(GetCurrentThreadId(), RELEASE, vk as WPARAM, extended) != 0 {
+                            return 1;
+                        }
+                    }
+                }
             }
         } else if down && vk == VK_ESCAPE && STATE.load(Relaxed) == DRAG {
             STATE.store(DONE, Relaxed);
             tell_main(WM_CANCEL, POINT { x: 0, y: 0 });
             return 1;
+        } else if down {
+            CHORD.store(true, Relaxed);
         }
     }
     CallNextHookEx(null_mut(), code, wp, lp)
@@ -145,7 +179,7 @@ unsafe extern "system" fn on_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             (WM_LBUTTONDOWN, NONE) if held() == KEY.load(Relaxed) && !overlay::OPEN.load(Relaxed) => {
                 STATE.store(DRAG, Relaxed);
                 tell_main(WM_DOWN, at);
-                tell_self(MASK);
+                USED.store(true, Relaxed);
                 return 1; // the window below must not notice the drag
             }
             (WM_LBUTTONUP, s) if s != NONE => {
