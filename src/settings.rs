@@ -2,6 +2,7 @@
 
 use crate::config::{hotkey_name, works_alone, Config, Dim, Super};
 use crate::gdi::*;
+use crate::lang::{tr, trf, Language};
 use crate::{app, log};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -26,6 +27,7 @@ const DIR: i32 = 15;
 const BROWSE: i32 = 16;
 const SNAP: i32 = 17;
 const SUPER: i32 = 18;
+const LANGUAGE: i32 = 19;
 /// The remark beside a hotkey field has the id of the field plus this.
 const REMARK: i32 = 100;
 /// A key press caught by the hook: wparam is the modifiers << 16 | key.
@@ -68,7 +70,7 @@ unsafe fn get_text(parent: HWND, id: i32) -> String {
 }
 
 unsafe fn warn(hwnd: HWND, s: &str) {
-    MessageBoxW(hwnd, wide(s).as_ptr(), wide("Sniparuste 设置").as_ptr(), MB_OK | MB_ICONWARNING);
+    MessageBoxW(hwnd, wide(s).as_ptr(), wide(tr("Sniparuste 设置", "Sniparuste settings")).as_ptr(), MB_OK | MB_ICONWARNING);
 }
 
 /// Opens the window, or brings the open one to the front.
@@ -85,7 +87,7 @@ pub fn open() -> HWND {
         let scale = scale_at(at);
         let px = |v: i32| (v as f32 * scale).round() as i32;
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let mut r = RECT { left: 0, top: 0, right: px(440), bottom: px(402) };
+        let mut r = RECT { left: 0, top: 0, right: px(440), bottom: px(440) };
         AdjustWindowRectEx(&mut r, style, 0, 0);
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -94,7 +96,7 @@ pub fn open() -> HWND {
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT | WS_EX_TOPMOST,
             wide("SniparusteSettings").as_ptr(),
-            wide("Sniparuste 设置").as_ptr(),
+            wide(tr("Sniparuste 设置", "Sniparuste settings")).as_ptr(),
             style,
             (work.left + work.right - w) / 2,
             (work.top + work.bottom - h) / 2,
@@ -136,40 +138,48 @@ pub fn open() -> HWND {
         let edit = WS_TABSTOP | ES_AUTOHSCROLL as u32;
         let push = WS_TABSTOP | BS_PUSHBUTTON as u32;
         for (id, label, value, y) in
-            [(SNIP, "截图热键", &c.snip_hotkey, 20), (PIN, "贴图热键", &c.pin_hotkey, 56)]
+            [(SNIP, tr("截图热键", "Snip hotkey"), &c.snip_hotkey, 20), (PIN, tr("贴图热键", "Pin hotkey"), &c.pin_hotkey, 56)]
         {
             add("STATIC", label, SS_CENTERIMAGE, 0, 20, y, 80, 26);
             let e = add("EDIT", value, edit | ES_READONLY as u32, id, 104, y, 150, 26);
-            add("STATIC", "点进输入框后按键", SS_CENTERIMAGE, id + REMARK, 264, y, 170, 26);
+            add("STATIC", tr("点进输入框后按键", "Click, then press keys"), SS_CENTERIMAGE, id + REMARK, 264, y, 170, 26);
             ImmAssociateContext(e, null_mut());
             SetWindowSubclass(e, Some(hotkey_proc), 1, 0);
         }
-        add("STATIC", "拖动贴图", SS_CENTERIMAGE, 0, 20, 92, 80, 26);
+        add("STATIC", tr("拖动贴图", "Drag to pin"), SS_CENTERIMAGE, 0, 20, 92, 80, 26);
         // The height includes the opened list.
         let list = WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32;
         let b = add("COMBOBOX", "", list, SUPER, 104, 92, 150, 200);
         for (i, k) in Super::ALL.iter().enumerate() {
-            SendMessageW(b, CB_ADDSTRING, 0, wide(k.2).as_ptr() as LPARAM);
+            SendMessageW(b, CB_ADDSTRING, 0, wide(k.0.name()).as_ptr() as LPARAM);
             if k.0 == c.super_key {
                 SendMessageW(b, CB_SETCURSEL, i, 0);
             }
         }
-        add("STATIC", "按住此键拖出范围，松开即贴", SS_CENTERIMAGE, 0, 264, 92, 170, 26);
+        add("STATIC", tr("按住此键拖出范围，松开即贴", "Hold, drag, release to pin"), SS_CENTERIMAGE, 0, 264, 92, 176, 26);
         let check = WS_TABSTOP | BS_AUTOCHECKBOX as u32;
         for (id, label, on, y) in [
-            (SNAP, "截图时自动识别窗口和边框（滚轮切换范围）", c.snap, 134),
-            (DIM, "截图时让选区外变暗", c.dim == Dim::Always, 164),
-            (BORDER, "贴图显示 1 像素边框", c.pin_border, 194),
-            (SHADOW, "贴图显示发光阴影", c.pin_shadow, 224),
+            (SNAP, tr("截图时自动识别窗口和边框（滚轮切换范围）", "Detect windows and boxes (scroll for larger areas)"), c.snap, 134),
+            (DIM, tr("截图时让选区外变暗", "Dim the screen outside the selection"), c.dim == Dim::Always, 164),
+            (BORDER, tr("贴图显示 1 像素边框", "Show a 1-pixel border around pins"), c.pin_border, 194),
+            (SHADOW, tr("贴图显示发光阴影", "Show a glow around pins"), c.pin_shadow, 224),
         ] {
             let b = add("BUTTON", label, check, id, 20, y, 400, 24);
             SendMessageW(b, BM_SETCHECK, on as usize, 0);
         }
-        add("STATIC", "保存目录（留空则存到“图片\\Sniparuste”）", 0, 0, 20, 262, 400, 20);
+        add("STATIC", tr("保存目录（留空则存到“图片\\Sniparuste”）", "Save folder (leave empty for Pictures\\Sniparuste)"), 0, 0, 20, 262, 400, 20);
         add("EDIT", &c.save_dir, edit, DIR, 20, 286, 312, 26);
-        add("BUTTON", "浏览...", push, BROWSE, 340, 286, 80, 26);
-        add("BUTTON", "保存", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, 240, 354, 86, 30);
-        add("BUTTON", "取消", push, IDCANCEL, 334, 354, 86, 30);
+        add("BUTTON", tr("浏览...", "Browse..."), push, BROWSE, 340, 286, 80, 26);
+        add("STATIC", tr("界面语言", "Language"), SS_CENTERIMAGE, 0, 20, 330, 80, 26);
+        let b = add("COMBOBOX", "", list, LANGUAGE, 104, 330, 150, 200);
+        for (i, l) in Language::ALL.iter().enumerate() {
+            SendMessageW(b, CB_ADDSTRING, 0, wide(l.2).as_ptr() as LPARAM);
+            if l.0 == c.language {
+                SendMessageW(b, CB_SETCURSEL, i, 0);
+            }
+        }
+        add("BUTTON", tr("保存", "Save"), WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, 240, 392, 86, 30);
+        add("BUTTON", tr("取消", "Cancel"), push, IDCANCEL, 334, 392, 86, 30);
         FONT.set(Some(font));
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -180,7 +190,7 @@ pub fn open() -> HWND {
 
 unsafe fn browse(hwnd: HWND) {
     CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-    let title = wide("选择截图保存目录");
+    let title = wide(tr("选择截图保存目录", "Choose where to save screenshots"));
     let mut b: BROWSEINFOW = std::mem::zeroed();
     b.hwndOwner = hwnd;
     b.lpszTitle = title.as_ptr();
@@ -208,20 +218,27 @@ unsafe fn save(hwnd: HWND) {
         save_dir: get_text(hwnd, DIR).trim().trim_matches('"').to_string(),
         pin_border: on(BORDER),
         pin_shadow: on(SHADOW),
+        language: Language::ALL
+            .get(SendMessageW(GetDlgItem(hwnd, LANGUAGE), CB_GETCURSEL, 0, 0) as usize)
+            .map_or(Language::Auto, |l| l.0),
     };
     if !c.save_dir.is_empty() && !Path::new(&c.save_dir).is_absolute() {
-        return warn(hwnd, "保存目录要写完整路径，例如 D:\\截图。");
+        return warn(hwnd, tr("保存目录要写完整路径，例如 D:\\截图。", "Enter the full path of the save folder, for example D:\\Screenshots."));
     }
     if c.snip_hotkey == c.pin_hotkey {
-        return warn(hwnd, "两个热键不能相同。");
+        return warn(hwnd, tr("两个热键不能相同。", "The two hotkeys must be different."));
     }
     let taken = app::try_hotkeys(&c);
     app::suspend_hotkeys();
     if !taken.is_empty() {
-        return warn(hwnd, &format!("热键 {} 已被其他程序占用。\n请换一个，或先退出占用它的程序（例如 Snipaste 默认使用 F1 和 F3）。", taken.join("、")));
+        return warn(hwnd, &trf!(
+            "热键 {} 已被其他程序占用。\n请换一个，或先退出占用它的程序（例如 Snipaste 默认使用 F1 和 F3）。",
+            "Already used by another program: {}.\nChoose another hotkey, or exit that program first (Snipaste, for example, uses F1 and F3 by default).",
+            taken.join(tr("、", ", "))
+        ));
     }
     if let Err(e) = c.store() {
-        return warn(hwnd, &format!("无法写入配置文件：\n{e}"));
+        return warn(hwnd, &trf!("无法写入配置文件：\n{}", "Could not write the settings file:\n{}", e));
     }
     app::apply_config(c);
     DestroyWindow(hwnd);
@@ -274,14 +291,14 @@ unsafe fn take_hotkey(h: HWND, mods: u32, vk: u16) {
     // A key needed for typing must not be taken away from every other program.
     let safe = mods & !4 != 0 || works_alone(vk as u32);
     let remark = match hotkey_name(mods, vk as u32) {
-        None => "这个键不支持",
-        Some(_) if !safe => "请加上 Ctrl、Alt 或 Win",
+        None => tr("这个键不支持", "This key can't be used"),
+        Some(_) if !safe => tr("请加上 Ctrl、Alt 或 Win", "Add Ctrl, Alt or Win"),
         Some(s) => {
             SetWindowTextW(h, wide(&s).as_ptr());
             if app::hotkey_is_free(mods, vk as u32) {
-                "✓ 可用"
+                tr("✓ 可用", "✓ Available")
             } else {
-                "✗ 已被其他程序占用"
+                tr("✗ 已被其他程序占用", "✗ Used by another app")
             }
         }
     };
@@ -297,7 +314,7 @@ unsafe extern "system" fn hotkey_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM,
         WM_SETFOCUS => {
             catch_keys(h);
             let label = GetDlgItem(GetParent(h), GetDlgCtrlID(h) + REMARK);
-            SetWindowTextW(label, wide("请按下新的热键...").as_ptr());
+            SetWindowTextW(label, wide(tr("请按下新的热键...", "Press the new hotkey...")).as_ptr());
         }
         WM_KILLFOCUS | WM_DESTROY => release_keys(),
         WM_CAUGHT => {

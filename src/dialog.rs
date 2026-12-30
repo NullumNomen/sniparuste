@@ -2,6 +2,7 @@
 
 use crate::export;
 use crate::gdi::wide;
+use crate::lang::tr;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use windows_sys::Win32::Foundation::HWND;
@@ -12,7 +13,7 @@ pub fn save_png(owner: HWND) -> Option<PathBuf> {
     for (d, c) in buf.iter_mut().zip(format!("{}.png", export::stamp()).encode_utf16()) {
         *d = c;
     }
-    let (filter, ext) = (wide("PNG 图片\0*.png\0"), wide("png"));
+    let (filter, ext) = (wide(tr("PNG 图片\0*.png\0", "PNG image\0*.png\0")), wide("png"));
     unsafe {
         let mut o: OPENFILENAMEW = std::mem::zeroed();
         o.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;

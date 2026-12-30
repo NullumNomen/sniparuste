@@ -1,3 +1,4 @@
+use crate::lang::{tr, trf, Language};
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -21,12 +22,18 @@ pub enum Super {
 }
 
 impl Super {
-    pub const ALL: [(Super, &str, &str); 4] = [
-        (Super::Off, "off", "关闭"),
-        (Super::Win, "win", "Win"),
-        (Super::Alt, "alt", "Alt"),
-        (Super::Ctrl, "ctrl", "Ctrl"),
-    ];
+    pub const ALL: [(Super, &str); 4] =
+        [(Super::Off, "off"), (Super::Win, "win"), (Super::Alt, "alt"), (Super::Ctrl, "ctrl")];
+
+    /// The name to show.
+    pub fn name(self) -> &'static str {
+        match self {
+            Super::Off => tr("关闭", "Off"),
+            Super::Win => "Win",
+            Super::Alt => "Alt",
+            Super::Ctrl => "Ctrl",
+        }
+    }
 
     /// The RegisterHotKey modifier bit.
     pub fn bit(self) -> u32 {
@@ -50,6 +57,7 @@ pub struct Config {
     pub save_dir: String,
     pub pin_border: bool,
     pub pin_shadow: bool,
+    pub language: Language,
 }
 
 impl Default for Config {
@@ -63,6 +71,7 @@ impl Default for Config {
             save_dir: String::new(),
             pin_border: true,
             pin_shadow: true,
+            language: Language::Auto,
         }
     }
 }
@@ -72,6 +81,7 @@ fn render(c: &Config) -> String {
     let q = |s: &str| toml::Value::String(s.to_string()).to_string();
     let dim = if c.dim == Dim::Always { "always" } else { "never" };
     let super_key = Super::ALL.iter().find(|k| k.0 == c.super_key).map_or("off", |k| k.1);
+    let language = Language::ALL.iter().find(|l| l.0 == c.language).map_or("auto", |l| l.1);
     format!(
         r#"# 由 Sniparuste 的“设置”窗口生成，请在那里修改。
 
@@ -100,6 +110,9 @@ pin_border = {}
 
 # 贴图四周是否带发光阴影
 pin_shadow = {}
+
+# 界面语言：auto（跟随 Windows）/ zh / en
+language = "{language}"
 "#,
         q(&c.snip_hotkey),
         q(&c.pin_hotkey),
@@ -130,14 +143,22 @@ impl Config {
         match std::fs::read_to_string(&p) {
             Ok(s) => match toml::from_str(s.trim_start_matches('\u{feff}')) {
                 Ok(c) => (c, None),
-                Err(e) => (Config::default(), Some(format!("配置文件有误，已使用默认值：\n{e}"))),
+                Err(e) => (Config::default(), Some(trf!(
+                    "配置文件有误，已使用默认值：\n{}",
+                    "The settings file has an error, so the defaults are used:\n{}",
+                    e
+                ))),
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let c = Config::default();
                 let _ = c.store();
                 (c, None)
             }
-            Err(e) => (Config::default(), Some(format!("无法读取配置文件，已使用默认值：\n{e}"))),
+            Err(e) => (Config::default(), Some(trf!(
+                "无法读取配置文件，已使用默认值：\n{}",
+                "Could not read the settings file, so the defaults are used:\n{}",
+                e
+            ))),
         }
     }
 
@@ -284,10 +305,12 @@ mod tests {
             save_dir: r#"D:\截图's "new" \u0041"#.into(),
             pin_border: false,
             pin_shadow: false,
+            language: Language::En,
             ..Config::default()
         };
         let keys = Super::ALL.map(|k| Config { super_key: k.0, ..Config::default() });
-        for c in keys.into_iter().chain([Config::default(), odd]) {
+        let languages = Language::ALL.map(|l| Config { language: l.0, ..Config::default() });
+        for c in keys.into_iter().chain(languages).chain([Config::default(), odd]) {
             assert_eq!(toml::from_str::<Config>(&render(&c)).unwrap(), c);
         }
     }
@@ -297,6 +320,7 @@ mod tests {
         let c: Config = toml::from_str("dim = \"never\"").unwrap();
         assert_eq!(c.dim, Dim::Never);
         assert_eq!(c.snip_hotkey, "Ctrl+Alt+A");
+        assert_eq!(c.language, Language::Auto);
         let c: Config = toml::from_str("dim = \"auto\"").unwrap();
         assert_eq!(c.dim, Dim::Always);
     }

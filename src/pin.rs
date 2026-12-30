@@ -4,6 +4,7 @@
 use crate::fx::{self, Turn};
 use crate::gdi::{self, *};
 use crate::geom::{zoom_origin, R};
+use crate::lang::tr;
 use crate::{app, dialog, export};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
@@ -231,7 +232,7 @@ fn show(pin: Pin, x: i32, y: i32) -> Option<HWND> {
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | if topmost { WS_EX_TOPMOST } else { 0 },
             wide("SniparustePin").as_ptr(),
-            wide("Sniparuste 贴图").as_ptr(),
+            wide(tr("Sniparuste 贴图", "Sniparuste pin")).as_ptr(),
             WS_POPUP,
             x,
             y,
@@ -467,7 +468,7 @@ unsafe fn copy(hwnd: HWND) {
     // The clipboard may send messages to this window, so hold no borrow then.
     let own = with(hwnd, |p| p.source().crop(&p.source().bounds())).flatten();
     if own.is_some_and(|d| !export::copy_image(hwnd, &d)) {
-        app::notify("复制失败", "剪贴板正被其他程序占用，请重试。");
+        app::notify(tr("复制失败", "Could not copy"), tr("剪贴板正被其他程序占用，请重试。", "Another program is using the clipboard. Please try again."));
     }
 }
 
@@ -498,21 +499,21 @@ unsafe fn build_menu(hwnd: HWND) -> Option<HMENU> {
     let (gray, invert, topmost) = with(hwnd, |p| (p.gray, p.invert, p.topmost))?;
     let check = |on: bool| if on { MF_CHECKED } else { 0 };
     let e = CreatePopupMenu();
-    item(e, LEFT, "向左旋转", 0);
-    item(e, RIGHT, "向右旋转", 0);
-    item(e, FLIP_H, "水平翻转", 0);
-    item(e, FLIP_V, "垂直翻转", 0);
-    item(e, GRAY, "灰度", check(gray));
-    item(e, INVERT, "反色", check(invert));
+    item(e, LEFT, tr("向左旋转", "Rotate left"), 0);
+    item(e, RIGHT, tr("向右旋转", "Rotate right"), 0);
+    item(e, FLIP_H, tr("水平翻转", "Flip horizontally"), 0);
+    item(e, FLIP_V, tr("垂直翻转", "Flip vertically"), 0);
+    item(e, GRAY, tr("灰度", "Grayscale"), check(gray));
+    item(e, INVERT, tr("反色", "Invert colors"), check(invert));
     let m = CreatePopupMenu();
-    item(m, COPY, "复制\tCtrl+C", 0);
-    item(m, SAVE, "保存\tCtrl+S", 0);
-    item(m, SAVE_AS, "另存为...\tCtrl+Shift+S", 0);
+    item(m, COPY, tr("复制\tCtrl+C", "Copy\tCtrl+C"), 0);
+    item(m, SAVE, tr("保存\tCtrl+S", "Save\tCtrl+S"), 0);
+    item(m, SAVE_AS, tr("另存为...\tCtrl+Shift+S", "Save as...\tCtrl+Shift+S"), 0);
     AppendMenuW(m, MF_SEPARATOR, 0, null());
-    item(m, TOPMOST, "保持最上", check(topmost));
-    item(m, e as usize, "图像处理", MF_POPUP);
+    item(m, TOPMOST, tr("保持最上", "Always on top"), check(topmost));
+    item(m, e as usize, tr("图像处理", "Edit image"), MF_POPUP);
     AppendMenuW(m, MF_SEPARATOR, 0, null());
-    item(m, CLOSE, "关闭\tEsc", 0);
+    item(m, CLOSE, tr("关闭\tEsc", "Close\tEsc"), 0);
     Some(m)
 }
 
