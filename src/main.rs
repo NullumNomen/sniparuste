@@ -13,6 +13,8 @@ mod overlay;
 mod pin;
 mod selftest;
 mod settings;
+mod snap;
+mod superkey;
 mod toolbar;
 
 use std::ptr::null;

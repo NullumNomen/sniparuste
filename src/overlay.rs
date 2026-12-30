@@ -8,9 +8,12 @@ use crate::gdi::*;
 use crate::annot::{mix, Kind, Shape};
 use crate::geom::*;
 use crate::toolbar::{self, Action, Btn, Layout, State, Style, Tool, ACCENT, INK, PANEL, TOOLS};
+use crate::snap::{self, Edges};
 use crate::{app, export, log, pin};
 use std::cell::Cell;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -21,6 +24,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const COLS: i32 = 17;
 const ROWS: i32 = 11;
+/// The search for boxes in the picture is done.
+const WM_EDGES: u32 = WM_APP + 1;
+
+/// Whether the overlay is on screen, readable from any thread.
+pub static OPEN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -75,6 +83,16 @@ pub struct Overlay {
     /// First half of a character typed as a UTF-16 surrogate pair.
     surrogate: Option<u16>,
     label: Dib,
+    /// Offer windows and boxes under the cursor.
+    snap: bool,
+    /// Windows from front to back.
+    windows: Vec<R>,
+    edges: Option<Edges>,
+    finding: Option<Receiver<Edges>>,
+    /// Chosen with the wheel; kept until the cursor leaves it.
+    locked: Option<R>,
+    /// Started by the super key: letting go pins at once.
+    quick: bool,
     /// Scratch bitmap for blending one round handle.
     knob: Dib,
     paints: u32,
@@ -121,6 +139,12 @@ impl Overlay {
             wheel: 0,
             surrogate: None,
             label: Dib::new(px(110.0), px(24.0))?,
+            snap: false,
+            windows: Vec::new(),
+            edges: None,
+            finding: None,
+            locked: None,
+            quick: false,
             knob: Dib::new(2 * (px(5.0) + 1), 2 * (px(5.0) + 1))?,
             shot,
             paints: 0,
@@ -135,6 +159,80 @@ impl Overlay {
 
     fn monitor(&self, p: (i32, i32)) -> R {
         self.monitors.iter().copied().find(|m| m.contains(p)).unwrap_or(self.shot.bounds())
+    }
+
+    /// What a click at `p` could take, from the smallest box to the monitor.
+    fn targets(&self, p: (i32, i32)) -> Vec<R> {
+        let mon = self.monitor(p);
+        let window = self.windows.iter().copied().find(|w| w.contains(p));
+        let outer = window.unwrap_or(mon);
+        let mut v = self.edges.as_ref().map_or(Vec::new(), |e| e.boxes(p, &outer));
+        v.push(outer);
+        if outer != mon {
+            v.push(mon);
+        }
+        v
+    }
+
+    /// The area to highlight before anything is selected.
+    fn target(&mut self) -> Option<R> {
+        if !self.snap {
+            return None;
+        }
+        self.locked = self.locked.filter(|r| r.contains(self.cursor));
+        self.locked.or_else(|| self.targets(self.cursor).first().copied())
+    }
+
+    /// The wheel switches to the next larger or smaller area.
+    fn step_target(&mut self, delta: i32) {
+        self.wheel += delta;
+        let steps = self.wheel / 120;
+        self.wheel %= 120;
+        if steps == 0 || !self.snap {
+            return;
+        }
+        let v = self.targets(self.cursor);
+        let now = self.scene.sel.and_then(|s| v.iter().position(|r| *r == s)).unwrap_or(0) as i32;
+        let i = (now + steps).clamp(0, v.len() as i32 - 1) as usize;
+        self.locked = (i > 0).then(|| v[i]);
+        self.update(Mode::Idle, Some(v[i]));
+    }
+
+    /// `windows` in screen coordinates, front to back.
+    pub fn offer(&mut self, windows: Vec<R>) {
+        let all = self.shot.bounds();
+        let local = windows.iter().map(|w| w.offset(-self.origin.0, -self.origin.1).intersect(&all));
+        self.windows = local.filter(|w| !w.is_empty()).collect();
+        self.snap = true;
+    }
+
+    /// Looks for boxes on another thread, which takes a few dozen milliseconds.
+    fn find_edges(&mut self) {
+        let gray = snap::brightness(self.shot.pixels());
+        let (w, h, scale) = (self.shot.w as usize, self.shot.h as usize, self.scale);
+        let (tx, rx) = channel();
+        self.finding = Some(rx);
+        let hwnd = self.hwnd as isize;
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let e = Edges::find(&gray, w, h, scale);
+            log::write(&format!("{} edges found in {:.1}ms", e.len(), t.elapsed().as_secs_f64() * 1e3));
+            if tx.send(e).is_ok() {
+                unsafe {
+                    PostMessageW(hwnd as HWND, WM_EDGES, 0, 0);
+                }
+            }
+        });
+    }
+
+    fn take_edges(&mut self) {
+        if let Some(e) = self.finding.take().and_then(|r| r.try_recv().ok()) {
+            self.edges = Some(e);
+            if self.mode == Mode::Idle {
+                let t = self.target();
+                self.update(Mode::Idle, t);
+            }
+        }
     }
 
     unsafe fn draw_label(&self, sel: &R) {
@@ -192,7 +290,7 @@ impl Overlay {
         let new = Scene {
             sel,
             // On a very small selection the handles would hide the content.
-            handles: sel.is_some_and(|s| s.w().min(s.h()) >= 3 * self.knob.w),
+            handles: !matches!(mode, Mode::Idle | Mode::Pressed(_)) && sel.is_some_and(|s| s.w().min(s.h()) >= 3 * self.knob.w),
             mag: magnify.then(|| place_magnifier(self.cursor, self.mag.w, self.mag.h, self.px(20.0), &mon)),
             bar,
             tip: bar.filter(|_| self.hover.is_some() || self.note.is_some()).map(|r| {
@@ -502,6 +600,9 @@ impl Overlay {
 
     /// The wheel resizes the active tool, also in the middle of a stroke.
     pub fn scroll(&mut self, delta: i32) {
+        if self.mode == Mode::Idle {
+            return self.step_target(delta);
+        }
         let Some(tool) = self.tool else { return };
         self.wheel += delta;
         let steps = self.wheel / 120;
@@ -581,7 +682,7 @@ impl Overlay {
                 edges => self.update(Mode::Resizing(edges, sel), Some(sel)),
             }
         } else {
-            self.update(Mode::Pressed(p), None);
+            self.update(Mode::Pressed(p), self.scene.sel);
         }
         None
     }
@@ -596,7 +697,10 @@ impl Overlay {
         }
         let all = self.shot.bounds();
         match self.mode {
-            Mode::Idle => self.update(Mode::Idle, None),
+            Mode::Idle => {
+                let t = self.target();
+                self.update(Mode::Idle, t);
+            }
             Mode::Pressed(a) => {
                 if (p.0 - a.0).abs().max((p.1 - a.1).abs()) >= self.px(3.0) {
                     self.update(Mode::Dragging(a), Some(R::from_points(a, p)));
@@ -635,8 +739,12 @@ impl Overlay {
     pub fn mouse_up(&mut self, p: (i32, i32)) {
         self.mouse_move(p);
         match self.mode {
-            // A click without dragging takes the whole monitor.
-            Mode::Pressed(_) => self.update(Mode::Selected, Some(self.monitor(p))),
+            // A click takes what is highlighted, or else the whole monitor.
+            Mode::Pressed(_) => {
+                let t = self.scene.sel.or_else(|| self.target()).unwrap_or(self.monitor(p));
+                self.locked = None;
+                self.update(Mode::Selected, Some(t));
+            }
             Mode::Drawing => {
                 self.mode = Mode::Selected;
                 self.commit();
@@ -700,8 +808,9 @@ pub fn is_open() -> bool {
     !CURRENT.get().is_null()
 }
 
-/// Takes a screenshot and opens the selection window on top of it.
-pub fn start(dim: bool) {
+/// Takes a screenshot and opens the selection window on top of it. With
+/// `quick` the button went down there while the super key was held.
+pub fn start(dim: bool, snap: bool, quick: Option<(i32, i32)>) {
     if is_open() {
         return;
     }
@@ -712,12 +821,17 @@ pub fn start(dim: bool) {
         return;
     };
     let captured = t.elapsed();
-    let cur = cursor();
-    let Some(o) = Overlay::new(shot, (v.l, v.t), dim, &monitors(), cur, scale_at(cur)) else {
+    let cur = quick.unwrap_or_else(cursor);
+    let windows = if snap || quick.is_some() { Some(snap::windows()) } else { None };
+    let Some(mut o) = Overlay::new(shot, (v.l, v.t), dim, &monitors(), cur, scale_at(cur)) else {
         log::write("overlay: out of memory");
         app::notify("截图失败", "内存不足。");
         return;
     };
+    if let Some(w) = windows {
+        o.offer(w);
+    }
+    o.quick = quick.is_some();
     let prepared = t.elapsed();
     if !open(o, v) {
         log::write("overlay: window creation failed");
@@ -731,12 +845,43 @@ pub fn start(dim: bool) {
         (prepared - captured).as_secs_f64() * 1e3,
         t.elapsed().as_secs_f64() * 1e3
     ));
+    if quick.is_none() && snap {
+        unsafe {
+            with(CURRENT.get(), |o| o.find_edges());
+        }
+    }
+}
+
+/// The button came up at `at`, or the quick pin was cancelled.
+pub fn quick_end(at: Option<(i32, i32)>) {
+    let hwnd = CURRENT.get();
+    unsafe {
+        let ready = with(hwnd, |o| {
+            if !o.quick {
+                return None;
+            }
+            let Some(p) = at else { return Some(false) };
+            let p = (p.0 - o.origin.0, p.1 - o.origin.1);
+            o.mouse_move(p);
+            // A plain click takes a window, but never the bare desktop.
+            let click = matches!(o.mode, Mode::Pressed(_));
+            let ok = !click || o.windows.iter().any(|w| w.contains(p));
+            o.mouse_up(p);
+            Some(ok)
+        });
+        match ready.flatten() {
+            Some(true) => finish(hwnd, Action::Pin),
+            Some(false) => finish(hwnd, Action::Cancel),
+            None => {}
+        }
+    }
 }
 
 fn open(o: Overlay, v: R) -> bool {
     unsafe {
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            // A quick pin leaves the keyboard focus where it is.
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | if o.quick { WS_EX_NOACTIVATE } else { 0 },
             wide("SniparusteOverlay").as_ptr(),
             wide("Sniparuste").as_ptr(),
             WS_POPUP,
@@ -754,15 +899,25 @@ fn open(o: Overlay, v: R) -> bool {
         }
         let o = Box::into_raw(Box::new(o));
         (*o).hwnd = hwnd;
-        (*o).update(Mode::Idle, None);
+        let quick = (*o).quick;
+        if quick {
+            let p = (*o).cursor;
+            (*o).mouse_down(p);
+        } else {
+            let t = (*o).target();
+            (*o).update(Mode::Idle, t);
+        }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, o as isize);
         CURRENT.set(hwnd);
+        OPEN.store(true, Ordering::Relaxed);
         // Without this an active Chinese IME would swallow the letter shortcuts.
         ImmAssociateContext(hwnd, null_mut());
         IME_ON.set(false);
         SetWindowPos(hwnd, HWND_TOPMOST, v.l, v.t, v.w(), v.h(), SWP_NOACTIVATE);
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
+        ShowWindow(hwnd, if quick { SW_SHOWNOACTIVATE } else { SW_SHOW });
+        if !quick {
+            SetForegroundWindow(hwnd);
+        }
         UpdateWindow(hwnd);
         true
     }
@@ -946,6 +1101,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             sync_ime(hwnd);
         }
         WM_LBUTTONUP => {
+            // Normally the hook keeps this message; it is a way out if not.
+            if let Some(Some(o)) = with(hwnd, |o| o.quick.then_some(o.origin)) {
+                let p = point(lp);
+                quick_end(Some((p.0 + o.0, p.1 + o.1)));
+                return 0;
+            }
             with(hwnd, |o| o.mouse_up(point(lp)));
             ReleaseCapture();
         }
@@ -953,13 +1114,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_RBUTTONUP => {
             let cleared = with(hwnd, |o| {
                 o.cursor = point(lp);
+                if o.quick {
+                    return false;
+                }
                 if o.leave_tool() {
                     return true;
                 }
                 o.shapes.clear();
                 o.undone.clear();
-                let had = o.scene.sel.is_some();
-                o.update(Mode::Idle, None);
+                let had = o.mode != Mode::Idle;
+                let t = o.target();
+                o.update(Mode::Idle, t);
                 o.work = None;
                 had
             });
@@ -977,8 +1142,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             log::write("display changed during snip, cancelled");
             finish(hwnd, Action::Cancel);
         }
+        WM_EDGES => {
+            with(hwnd, |o| o.take_edges());
+        }
         WM_NCDESTROY => {
             CURRENT.set(null_mut());
+            OPEN.store(false, Ordering::Relaxed);
             let p = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Overlay;
             if !p.is_null() {
                 let o = Box::from_raw(p);

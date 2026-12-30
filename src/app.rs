@@ -2,7 +2,7 @@
 
 use crate::config::{self, parse_hotkey, Config, Dim};
 use crate::gdi::*;
-use crate::{export, log, overlay, pin, settings};
+use crate::{export, log, overlay, pin, settings, superkey};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
@@ -80,6 +80,7 @@ pub fn resume_hotkeys() {
 }
 
 pub fn apply_config(c: Config) {
+    superkey::apply(main_window(), c.super_key.bit());
     set_config(c);
     pin::apply_config();
     unsafe {
@@ -194,13 +195,13 @@ unsafe fn menu_is_open() -> bool {
     GetGUIThreadInfo(GetCurrentThreadId(), &mut g) != 0 && g.flags & busy != 0
 }
 
-fn snip() {
+fn snip(quick: Option<(i32, i32)>) {
+    let c = config();
+    overlay::start(c.dim == Dim::Always, c.snap, quick);
+}
 
-    let dim = match config().dim {
-        Dim::Always => true,
-        Dim::Never => false,
-    };
-    overlay::start(dim);
+fn point(lp: LPARAM) -> (i32, i32) {
+    (lp as u16 as i16 as i32, (lp >> 16) as u16 as i16 as i32)
 }
 
 fn pin_clipboard() {
@@ -307,15 +308,18 @@ unsafe fn command(hwnd: HWND, id: usize) {
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_HOTKEY if wp as i32 == HK_SNIP => snip(),
+        WM_HOTKEY if wp as i32 == HK_SNIP => snip(None),
         WM_HOTKEY if wp as i32 == HK_PIN => pin_clipboard(),
         WM_TIMER if wp == TIMER_SNIP => {
             KillTimer(hwnd, TIMER_SNIP);
-            snip();
+            snip(None);
         }
+        superkey::WM_DOWN => snip(Some(point(lp))),
+        superkey::WM_UP => overlay::quick_end(Some(point(lp))),
+        superkey::WM_CANCEL => overlay::quick_end(None),
         WM_COMMAND => command(hwnd, wp & 0xFFFF),
         WM_TRAY => match lp as u32 {
-            WM_LBUTTONUP => snip(),
+            WM_LBUTTONUP => snip(None),
             WM_RBUTTONUP => menu(hwnd),
             _ => {}
         },
@@ -389,6 +393,7 @@ pub fn run() {
             notify("Sniparuste", &w);
         }
         resume_hotkeys();
+        superkey::apply(hwnd, config().super_key.bit());
         log::write(&format!("started, desktop {:?}", virtual_screen()));
 
         let mut m: MSG = std::mem::zeroed();

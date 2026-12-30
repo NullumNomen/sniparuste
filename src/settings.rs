@@ -1,6 +1,6 @@
 //! The settings window. Changes apply as soon as they are saved.
 
-use crate::config::{hotkey_name, works_alone, Config, Dim};
+use crate::config::{hotkey_name, works_alone, Config, Dim, Super};
 use crate::gdi::*;
 use crate::{app, log};
 use std::cell::{Cell, RefCell};
@@ -24,6 +24,8 @@ const BORDER: i32 = 13;
 const SHADOW: i32 = 14;
 const DIR: i32 = 15;
 const BROWSE: i32 = 16;
+const SNAP: i32 = 17;
+const SUPER: i32 = 18;
 /// The remark beside a hotkey field has the id of the field plus this.
 const REMARK: i32 = 100;
 /// A key press caught by the hook: wparam is the modifiers << 16 | key.
@@ -83,7 +85,7 @@ pub fn open() -> HWND {
         let scale = scale_at(at);
         let px = |v: i32| (v as f32 * scale).round() as i32;
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let mut r = RECT { left: 0, top: 0, right: px(440), bottom: px(336) };
+        let mut r = RECT { left: 0, top: 0, right: px(440), bottom: px(402) };
         AdjustWindowRectEx(&mut r, style, 0, 0);
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -142,20 +144,32 @@ pub fn open() -> HWND {
             ImmAssociateContext(e, null_mut());
             SetWindowSubclass(e, Some(hotkey_proc), 1, 0);
         }
+        add("STATIC", "拖动贴图", SS_CENTERIMAGE, 0, 20, 92, 80, 26);
+        // The height includes the opened list.
+        let list = WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32;
+        let b = add("COMBOBOX", "", list, SUPER, 104, 92, 150, 200);
+        for (i, k) in Super::ALL.iter().enumerate() {
+            SendMessageW(b, CB_ADDSTRING, 0, wide(k.2).as_ptr() as LPARAM);
+            if k.0 == c.super_key {
+                SendMessageW(b, CB_SETCURSEL, i, 0);
+            }
+        }
+        add("STATIC", "按住此键拖出范围，松开即贴", SS_CENTERIMAGE, 0, 264, 92, 170, 26);
         let check = WS_TABSTOP | BS_AUTOCHECKBOX as u32;
         for (id, label, on, y) in [
-            (DIM, "截图时让选区外变暗（远程网络慢时可关闭）", c.dim == Dim::Always, 98),
-            (BORDER, "贴图显示 1 像素边框", c.pin_border, 128),
-            (SHADOW, "贴图显示发光阴影", c.pin_shadow, 158),
+            (SNAP, "截图时自动识别窗口和边框（滚轮切换范围）", c.snap, 134),
+            (DIM, "截图时让选区外变暗", c.dim == Dim::Always, 164),
+            (BORDER, "贴图显示 1 像素边框", c.pin_border, 194),
+            (SHADOW, "贴图显示发光阴影", c.pin_shadow, 224),
         ] {
             let b = add("BUTTON", label, check, id, 20, y, 400, 24);
             SendMessageW(b, BM_SETCHECK, on as usize, 0);
         }
-        add("STATIC", "保存目录（留空则存到“图片\\Sniparuste”）", 0, 0, 20, 196, 400, 20);
-        add("EDIT", &c.save_dir, edit, DIR, 20, 220, 312, 26);
-        add("BUTTON", "浏览...", push, BROWSE, 340, 220, 80, 26);
-        add("BUTTON", "保存", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, 240, 288, 86, 30);
-        add("BUTTON", "取消", push, IDCANCEL, 334, 288, 86, 30);
+        add("STATIC", "保存目录（留空则存到“图片\\Sniparuste”）", 0, 0, 20, 262, 400, 20);
+        add("EDIT", &c.save_dir, edit, DIR, 20, 286, 312, 26);
+        add("BUTTON", "浏览...", push, BROWSE, 340, 286, 80, 26);
+        add("BUTTON", "保存", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, 240, 354, 86, 30);
+        add("BUTTON", "取消", push, IDCANCEL, 334, 354, 86, 30);
         FONT.set(Some(font));
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -186,6 +200,10 @@ unsafe fn save(hwnd: HWND) {
     let c = Config {
         snip_hotkey: get_text(hwnd, SNIP),
         pin_hotkey: get_text(hwnd, PIN),
+        super_key: Super::ALL
+            .get(SendMessageW(GetDlgItem(hwnd, SUPER), CB_GETCURSEL, 0, 0) as usize)
+            .map_or(Super::Off, |k| k.0),
+        snap: on(SNAP),
         dim: if on(DIM) { Dim::Always } else { Dim::Never },
         save_dir: get_text(hwnd, DIR).trim().trim_matches('"').to_string(),
         pin_border: on(BORDER),

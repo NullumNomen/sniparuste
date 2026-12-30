@@ -10,11 +10,42 @@ pub enum Dim {
     Never,
 }
 
+/// Held while dragging to pin an area directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Super {
+    Off,
+    Win,
+    Alt,
+    Ctrl,
+}
+
+impl Super {
+    pub const ALL: [(Super, &str, &str); 4] = [
+        (Super::Off, "off", "关闭"),
+        (Super::Win, "win", "Win"),
+        (Super::Alt, "alt", "Alt"),
+        (Super::Ctrl, "ctrl", "Ctrl"),
+    ];
+
+    /// The RegisterHotKey modifier bit.
+    pub fn bit(self) -> u32 {
+        match self {
+            Super::Off => 0,
+            Super::Alt => 1,
+            Super::Ctrl => 2,
+            Super::Win => 8,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub snip_hotkey: String,
     pub pin_hotkey: String,
+    pub super_key: Super,
+    pub snap: bool,
     pub dim: Dim,
     pub save_dir: String,
     pub pin_border: bool,
@@ -26,6 +57,8 @@ impl Default for Config {
         Config {
             snip_hotkey: "Ctrl+Alt+A".into(),
             pin_hotkey: "Ctrl+Alt+V".into(),
+            super_key: Super::Win,
+            snap: true,
             dim: Dim::Always,
             save_dir: String::new(),
             pin_border: true,
@@ -38,6 +71,7 @@ impl Default for Config {
 fn render(c: &Config) -> String {
     let q = |s: &str| toml::Value::String(s.to_string()).to_string();
     let dim = if c.dim == Dim::Always { "always" } else { "never" };
+    let super_key = Super::ALL.iter().find(|k| k.0 == c.super_key).map_or("off", |k| k.1);
     format!(
         r#"# 由 Sniparuste 的“设置”窗口生成，请在那里修改。
 
@@ -47,9 +81,15 @@ snip_hotkey = {}
 # 把剪贴板里的图片贴到屏幕上
 pin_hotkey = {}
 
+# 按住这个键拖动鼠标，直接截图并贴图：off / win / alt / ctrl
+super_key = "{super_key}"
+
+# 截图时是否自动识别窗口和边框
+snap = {}
+
 # 截图时是否让选区外变暗：
 #   always = 变暗
-#   never  = 不变暗，只画边框（远程网络很慢时可以减少传输量）
+#   never  = 不变暗，只画边框
 dim = "{dim}"
 
 # 保存目录，留空表示 图片\Sniparuste
@@ -63,6 +103,7 @@ pin_shadow = {}
 "#,
         q(&c.snip_hotkey),
         q(&c.pin_hotkey),
+        c.snap,
         q(&c.save_dir),
         c.pin_border,
         c.pin_shadow
@@ -238,12 +279,15 @@ mod tests {
         let odd = Config {
             snip_hotkey: "F1".into(),
             dim: Dim::Never,
+            super_key: Super::Off,
+            snap: false,
             save_dir: r#"D:\截图's "new" \u0041"#.into(),
             pin_border: false,
             pin_shadow: false,
             ..Config::default()
         };
-        for c in [Config::default(), odd] {
+        let keys = Super::ALL.map(|k| Config { super_key: k.0, ..Config::default() });
+        for c in keys.into_iter().chain([Config::default(), odd]) {
             assert_eq!(toml::from_str::<Config>(&render(&c)).unwrap(), c);
         }
     }
