@@ -42,6 +42,7 @@ Sniparuste talks to Win32 and GDI directly and repaints only the pixels that cha
 - 🎨 **Pick colors** – a magnifier shows the pixel under the cursor; press <kbd>C</kbd> to copy its hex code.
 - ↩️ **Restore** – closed a pin by mistake? Bring it back from the tray menu.
 - 🌐 **Two languages** – English and Simplified Chinese. Follows Windows, or choose one in Settings.
+- 🚀 **Start with Windows** – optional, one check box in Settings.
 - 📦 **Portable** – one file, no installer, no runtime to install.
 
 ## Install

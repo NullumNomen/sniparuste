@@ -2,6 +2,7 @@
 
 mod annot;
 mod app;
+mod autostart;
 mod config;
 mod dialog;
 mod export;

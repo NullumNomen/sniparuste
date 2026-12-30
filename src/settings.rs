@@ -3,7 +3,7 @@
 use crate::config::{hotkey_name, works_alone, Config, Dim, Super};
 use crate::gdi::*;
 use crate::lang::{tr, trf, Language};
-use crate::{app, log};
+use crate::{app, autostart, log};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -27,6 +27,7 @@ const DIR: i32 = 15;
 const BROWSE: i32 = 16;
 const SNAP: i32 = 17;
 const SUPER: i32 = 18;
+const AUTOSTART: i32 = 20;
 const LANGUAGE: i32 = 19;
 /// The remark beside a hotkey field has the id of the field plus this.
 const REMARK: i32 = 100;
@@ -87,7 +88,7 @@ pub fn open() -> HWND {
         let scale = scale_at(at);
         let px = |v: i32| (v as f32 * scale).round() as i32;
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let mut r = RECT { left: 0, top: 0, right: px(440), bottom: px(440) };
+        let mut r = RECT { left: 0, top: 0, right: px(440), bottom: px(470) };
         AdjustWindowRectEx(&mut r, style, 0, 0);
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -163,23 +164,24 @@ pub fn open() -> HWND {
             (DIM, tr("截图时让选区外变暗", "Dim the screen outside the selection"), c.dim == Dim::Always, 164),
             (BORDER, tr("贴图显示 1 像素边框", "Show a 1-pixel border around pins"), c.pin_border, 194),
             (SHADOW, tr("贴图显示发光阴影", "Show a glow around pins"), c.pin_shadow, 224),
+            (AUTOSTART, tr("开机时自动启动", "Start with Windows"), autostart::is_on(), 254),
         ] {
             let b = add("BUTTON", label, check, id, 20, y, 400, 24);
             SendMessageW(b, BM_SETCHECK, on as usize, 0);
         }
-        add("STATIC", tr("保存目录（留空则存到“图片\\Sniparuste”）", "Save folder (leave empty for Pictures\\Sniparuste)"), 0, 0, 20, 262, 400, 20);
-        add("EDIT", &c.save_dir, edit, DIR, 20, 286, 312, 26);
-        add("BUTTON", tr("浏览...", "Browse..."), push, BROWSE, 340, 286, 80, 26);
-        add("STATIC", tr("界面语言", "Language"), SS_CENTERIMAGE, 0, 20, 330, 80, 26);
-        let b = add("COMBOBOX", "", list, LANGUAGE, 104, 330, 150, 200);
+        add("STATIC", tr("保存目录（留空则存到“图片\\Sniparuste”）", "Save folder (leave empty for Pictures\\Sniparuste)"), 0, 0, 20, 292, 400, 20);
+        add("EDIT", &c.save_dir, edit, DIR, 20, 316, 312, 26);
+        add("BUTTON", tr("浏览...", "Browse..."), push, BROWSE, 340, 316, 80, 26);
+        add("STATIC", tr("界面语言", "Language"), SS_CENTERIMAGE, 0, 20, 360, 80, 26);
+        let b = add("COMBOBOX", "", list, LANGUAGE, 104, 360, 150, 200);
         for (i, l) in Language::ALL.iter().enumerate() {
             SendMessageW(b, CB_ADDSTRING, 0, wide(l.2).as_ptr() as LPARAM);
             if l.0 == c.language {
                 SendMessageW(b, CB_SETCURSEL, i, 0);
             }
         }
-        add("BUTTON", tr("保存", "Save"), WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, 240, 392, 86, 30);
-        add("BUTTON", tr("取消", "Cancel"), push, IDCANCEL, 334, 392, 86, 30);
+        add("BUTTON", tr("保存", "Save"), WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, 240, 422, 86, 30);
+        add("BUTTON", tr("取消", "Cancel"), push, IDCANCEL, 334, 422, 86, 30);
         FONT.set(Some(font));
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -241,6 +243,11 @@ unsafe fn save(hwnd: HWND) {
         return warn(hwnd, &trf!("无法写入配置文件：\n{}", "Could not write the settings file:\n{}", e));
     }
     app::apply_config(c);
+    let auto = on(AUTOSTART);
+    if auto != autostart::is_on() && !autostart::set(auto) {
+        log::write("autostart could not be changed");
+        warn(hwnd, tr("无法修改开机启动设置，其他设置已保存。", "The startup setting could not be changed. Everything else was saved."));
+    }
     DestroyWindow(hwnd);
 }
 

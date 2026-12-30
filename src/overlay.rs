@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::Ime::*;
@@ -99,6 +100,9 @@ pub struct Overlay {
     paints: u32,
     paint_total: f64,
     paint_max: f64,
+    /// When the last paint ended, and the longest wait between two of them (ms).
+    painted: Option<Instant>,
+    gap_max: f64,
 }
 
 thread_local! {
@@ -151,6 +155,8 @@ impl Overlay {
             paints: 0,
             paint_total: 0.0,
             paint_max: 0.0,
+            painted: None,
+            gap_max: 0.0,
         })
     }
 
@@ -1064,6 +1070,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 o.paints += 1;
                 o.paint_total += ms;
                 o.paint_max = o.paint_max.max(ms);
+                // Longer pauses mean that nobody moved the mouse.
+                let gap = o.painted.map_or(0.0, |p| p.elapsed().as_secs_f64() * 1e3);
+                if gap < 250.0 {
+                    o.gap_max = o.gap_max.max(gap);
+                }
+                o.painted = Some(Instant::now());
             });
         }
         WM_ERASEBKGND => return 1,
@@ -1074,7 +1086,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 1;
         }
         WM_MOUSEMOVE => {
-            with(hwnd, |o| o.mouse_move(point(lp)));
+            let area = with(hwnd, |o| {
+                o.mouse_move(point(lp));
+                matches!(o.mode, Mode::Dragging(_) | Mode::Moving(..) | Mode::Resizing(..))
+            });
+            // Windows paints only when no input is waiting, and a fast mouse
+            // always has some. So paint now, then wait for the screen to show
+            // it: the moves made meanwhile arrive as one. Strokes need them all.
+            UpdateWindow(hwnd);
+            if area == Some(true) {
+                DwmFlush();
+            }
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let p = point(lp);
@@ -1153,10 +1175,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if !p.is_null() {
                 let o = Box::from_raw(p);
                 log::write(&format!(
-                    "snip closed: {} paints, avg {:.2}ms, max {:.2}ms",
+                    "snip closed: {} paints, avg {:.2}ms, max {:.2}ms, longest gap {:.0}ms",
                     o.paints,
                     o.paint_total / o.paints.max(1) as f64,
-                    o.paint_max
+                    o.paint_max,
+                    o.gap_max
                 ));
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
