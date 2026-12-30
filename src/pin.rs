@@ -620,6 +620,14 @@ unsafe fn turn(hwnd: HWND, op: Turn) {
     smooth(hwnd);
 }
 
+/// Copies a pin just made from a snip; pasting that then points it out.
+pub fn copy_new(hwnd: HWND) {
+    unsafe {
+        copy(hwnd);
+        with(hwnd, |p| p.clip = GetClipboardSequenceNumber());
+    }
+}
+
 unsafe fn copy(hwnd: HWND) {
     // The clipboard may send messages to this window, so hold no borrow then.
     let own = with(hwnd, |p| p.source().crop(&p.source().bounds())).flatten();

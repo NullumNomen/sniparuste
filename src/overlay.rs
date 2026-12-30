@@ -97,7 +97,7 @@ pub struct Overlay {
     locked: Option<R>,
     /// Started by the super key: letting go pins at once.
     quick: bool,
-    /// Pins as soon as something is selected.
+    /// Pins and copies as soon as something is selected.
     pin: bool,
     /// Scratch bitmap for blending one round handle.
     knob: Dib,
@@ -949,6 +949,7 @@ unsafe fn with<T>(hwnd: HWND, f: impl FnOnce(&mut Overlay) -> T) -> Option<T> {
 unsafe fn finish(hwnd: HWND, action: Action) {
     let t = Instant::now();
     with(hwnd, |o| o.commit()); // text still being typed counts too
+    let mut to_copy = None;
     if action != Action::Cancel {
         let Some(Some((r, o))) = with(hwnd, |o| o.scene.sel.map(|s| (s, o.origin))) else { return };
         let Some(Some(img)) = with(hwnd, |o| o.work.as_ref().unwrap_or(&o.shot).crop(&r)) else {
@@ -958,7 +959,9 @@ unsafe fn finish(hwnd: HWND, action: Action) {
         match action {
             // The pin is painted before the overlay goes away: no gap, no flash.
             Action::Pin => {
-                let ok = pin::create(img, r.l + o.0, r.t + o.1).is_some();
+                let pinned = pin::create(img, r.l + o.0, r.t + o.1);
+                let ok = pinned.is_some();
+                to_copy = pinned.filter(|_| with(hwnd, |o| o.pin) == Some(true));
                 log::write(&format!(
                     "pin {}x{} ok={ok} visible={:.1}ms",
                     r.w(),
@@ -981,6 +984,10 @@ unsafe fn finish(hwnd: HWND, action: Action) {
         }
     }
     DestroyWindow(hwnd);
+    // Last, since another program may hold the clipboard for a moment.
+    if let Some(h) = to_copy {
+        pin::copy_new(h);
+    }
 }
 
 unsafe fn key(hwnd: HWND, vk: u16) {
