@@ -9,25 +9,25 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_DELETE};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-/// A check box has this id plus the number of its plugin, likewise for REMOVE.
-const ON: i32 = 100;
-const REMOVE: i32 = 200;
+const LIST: i32 = 11;
+const REMOVE: i32 = 12;
+const NOTE: i32 = 13;
 const FOLDER: i32 = 10;
-/// Label styles missing from the bindings used here.
-const SS_CENTERIMAGE: u32 = 0x200;
-const SS_ETCHEDHORZ: u32 = 0x10;
-/// The list has changed: build the content again.
+/// The list has changed: fill it again.
 const WM_REFILL: u32 = WM_APP + 1;
 /// Removing has ended: wparam says whether it worked, lparam is the plugin.
 const WM_REMOVED: u32 = WM_APP + 2;
-const W: i32 = 440;
+const W: i32 = 520;
 
 thread_local! {
     static OPEN: Cell<HWND> = const { Cell::new(null_mut()) };
     static FONT: RefCell<Option<Font>> = const { RefCell::new(None) };
+    /// Set while the program itself changes the list.
+    static FILLING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Lets Tab, Enter and Esc work in the window. True if `m` was handled.
@@ -84,26 +84,18 @@ pub unsafe fn open(parent: HWND) {
     }
     OPEN.set(hwnd);
     FONT.set(Some(Font::new((13.0 * scale).round() as i32)));
-    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (scale * 100.0).round() as isize);
-    fill_window(hwnd);
+    build(hwnd, scale);
+    fill_list(hwnd);
     EnableWindow(parent, 0);
     ShowWindow(hwnd, SW_SHOW);
 }
 
-/// Creates one row per plugin and fits the window around them.
-unsafe fn fill_window(hwnd: HWND) {
-    loop {
-        let c = GetWindow(hwnd, GW_CHILD);
-        if c.is_null() || DestroyWindow(c) == 0 {
-            break;
-        }
-    }
-    let scale = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as f32 / 100.0;
+unsafe fn build(hwnd: HWND, scale: f32) {
     let px = |v: i32| (v as f32 * scale).round() as i32;
     let font = FONT.with_borrow(|f| f.as_ref().map_or(null_mut(), |f| f.0));
     let add = |class: &str, text: &str, style: u32, id: i32, x: i32, y: i32, w: i32, h: i32| {
         let c = CreateWindowExW(
-            0,
+            if id == LIST { WS_EX_CLIENTEDGE } else { 0 },
             wide(class).as_ptr(),
             wide(text).as_ptr(),
             WS_CHILD | WS_VISIBLE | style,
@@ -119,42 +111,123 @@ unsafe fn fill_window(hwnd: HWND) {
         SendMessageW(c, WM_SETFONT, font as usize, 1);
         c
     };
-    let push = WS_TABSTOP | BS_PUSHBUTTON as u32;
-    let all = plugin::installed();
-    let mut y = 18;
-    for (i, p) in all.iter().enumerate() {
-        if i == 0 || all[i - 1].category != p.category {
-            y += if i == 0 { 0 } else { 8 };
-            add("STATIC", p.category.label(), SS_CENTERIMAGE, 0, 20, y, 110, 22);
-            add("STATIC", "", SS_ETCHEDHORZ, 0, 136, y + 11, W - 156, 2);
-            y += 26;
-        }
-        let mut text = format!("{}  ({})", p.label(), p.id).replace('&', "&&");
-        if !p.fits() {
-            text += &trf!(" · 仅支持 {}", " · {} only", p.systems());
-        } else if !p.systems().is_empty() {
-            text += &format!(" · {}", p.systems());
-        }
-        let b = add("BUTTON", &text, WS_TABSTOP | (BS_AUTOCHECKBOX | BS_LEFT) as u32, ON + i as i32, 20, y, W - 130, 28);
-        EnableWindow(b, p.fits() as i32);
-        SendMessageW(b, BM_SETCHECK, p.is_on() as usize, 0);
-        add("BUTTON", tr("移除...", "Remove..."), push, REMOVE + i as i32, W - 100, y, 80, 28);
-        y += 36;
+    let list = add("SysListView32", "", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, LIST, 20, 18, W - 40, 220);
+    let extra = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
+    SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, extra as LPARAM);
+    let columns = [
+        (tr("插件", "Plugin"), 150),
+        (tr("功能", "Category"), 110),
+        (tr("系统", "System"), 100),
+        (tr("文件夹", "Folder"), 114),
+    ];
+    for (i, (text, width)) in columns.into_iter().enumerate() {
+        let text = wide(text);
+        let mut c: LVCOLUMNW = std::mem::zeroed();
+        c.mask = LVCF_TEXT | LVCF_WIDTH;
+        c.cx = px(width);
+        c.pszText = text.as_ptr() as *mut u16;
+        SendMessageW(list, LVM_INSERTCOLUMNW, i, &c as *const _ as LPARAM);
     }
+    let push = WS_TABSTOP | BS_PUSHBUTTON as u32;
+    add("STATIC", "", 0, NOTE, 20, 246, W - 40, 40);
+    add("BUTTON", tr("移除...", "Remove..."), push, REMOVE, 20, 292, 90, 30);
+    add("BUTTON", tr("打开插件文件夹", "Open plugins folder"), push, FOLDER, 118, 292, 150, 30);
+    add("BUTTON", tr("关闭", "Close"), WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDCANCEL, W - 106, 292, 86, 30);
+    let mut r = RECT { left: 0, top: 0, right: px(W), bottom: px(340) };
+    AdjustWindowRectEx(&mut r, GetWindowLongPtrW(hwnd, GWL_STYLE) as u32, 0, 0);
+    SetWindowPos(hwnd, null_mut(), 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetFocus(list);
+}
+
+/// One row per plugin, in the order of plugin::installed().
+unsafe fn fill_list(hwnd: HWND) {
+    let list = GetDlgItem(hwnd, LIST);
+    FILLING.set(true);
+    SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+    let all = plugin::installed();
+    for (row, p) in all.iter().enumerate() {
+        let system = match p.systems() {
+            s if !p.fits() => trf!("仅 {}", "{} only", s),
+            s if s.is_empty() => "-".into(),
+            s => s,
+        };
+        for (column, text) in [p.label(), p.category.label(), &system, &p.id].into_iter().enumerate() {
+            let text = wide(text);
+            let mut i: LVITEMW = std::mem::zeroed();
+            i.mask = LVIF_TEXT;
+            i.iItem = row as i32;
+            i.iSubItem = column as i32;
+            i.pszText = text.as_ptr() as *mut u16;
+            let message = if column == 0 { LVM_INSERTITEMW } else { LVM_SETITEMW };
+            SendMessageW(list, message, 0, &i as *const _ as LPARAM);
+        }
+        // Without a box, a plugin for another system cannot be turned on.
+        set_box(list, row, if p.fits() { 1 + p.is_on() as u32 } else { 0 });
+    }
+    FILLING.set(false);
     let note = if all.is_empty() {
-        tr("还没有安装插件。\n把插件文件夹放进“插件文件夹”，这里就会显示。", "No plugins are installed.\nPut the folder of a plugin into the plugins folder and it appears here.")
+        tr("还没有安装插件。把插件的文件夹放进“插件文件夹”，这里就会显示。", "No plugins are installed. Put the folder of a plugin into the plugins folder and it appears here.")
     } else {
         tr("勾选即启用，立即生效。", "Checked plugins are on. Changes apply at once.")
     };
-    add("STATIC", note, 0, 0, 20, y + 4, W - 40, 40);
-    y += 56;
-    add("BUTTON", tr("打开插件文件夹", "Open plugins folder"), push, FOLDER, 20, y, 150, 30);
-    let close = add("BUTTON", tr("关闭", "Close"), WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDCANCEL, W - 106, y, 86, 30);
-    let mut r = RECT { left: 0, top: 0, right: px(W), bottom: px(y + 48) };
-    AdjustWindowRectEx(&mut r, GetWindowLongPtrW(hwnd, GWL_STYLE) as u32, 0, 0);
-    SetWindowPos(hwnd, null_mut(), 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    InvalidateRect(hwnd, null(), 1);
-    SetFocus(close);
+    SetWindowTextW(GetDlgItem(hwnd, NOTE), wide(note).as_ptr());
+    EnableWindow(GetDlgItem(hwnd, REMOVE), 0); // nothing is selected
+}
+
+/// Shows no box (0), an empty one (1) or a checked one (2).
+unsafe fn set_box(list: HWND, row: usize, image: u32) {
+    let mut i: LVITEMW = std::mem::zeroed();
+    i.stateMask = LVIS_STATEIMAGEMASK;
+    i.state = image << 12;
+    SendMessageW(list, LVM_SETITEMSTATE, row, &i as *const _ as LPARAM);
+}
+
+unsafe fn selected(hwnd: HWND) -> Option<&'static plugin::Plugin> {
+    let row = SendMessageW(GetDlgItem(hwnd, LIST), LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM);
+    plugin::installed().get(usize::try_from(row).ok()?)
+}
+
+unsafe fn notified(hwnd: HWND, n: *const NMHDR) -> LRESULT {
+    if (*n).idFrom != LIST as usize {
+        return 0;
+    }
+    match (*n).code {
+        // The space key would give a row without a box one.
+        LVN_ITEMCHANGING if !FILLING.get() => {
+            let c = &*(n as *const NMLISTVIEW);
+            let boxes = (c.uOldState ^ c.uNewState) & LVIS_STATEIMAGEMASK != 0;
+            let other = plugin::installed().get(c.iItem as usize).is_some_and(|p| !p.fits());
+            return (boxes && other) as LRESULT;
+        }
+        LVN_ITEMCHANGED if !FILLING.get() => {
+            let c = &*(n as *const NMLISTVIEW);
+            let (old, new) = ((c.uOldState & LVIS_STATEIMAGEMASK) >> 12, (c.uNewState & LVIS_STATEIMAGEMASK) >> 12);
+            let row = c.iItem as usize;
+            if let Some(p) = plugin::installed().get(row).filter(|p| old != new && new != 0 && p.fits()) {
+                if !switch(hwnd, &p.id, new == 2) {
+                    FILLING.set(true);
+                    set_box((*n).hwndFrom, row, old);
+                    FILLING.set(false);
+                }
+            }
+            EnableWindow(GetDlgItem(hwnd, REMOVE), selected(hwnd).is_some() as i32);
+        }
+        LVN_KEYDOWN if (*(n as *const NMLVKEYDOWN)).wVKey == VK_DELETE => {
+            PostMessageW(hwnd, WM_COMMAND, REMOVE as usize, 0);
+        }
+        NM_CUSTOMDRAW => {
+            let d = &mut *(n as *mut NMLVCUSTOMDRAW);
+            match d.nmcd.dwDrawStage {
+                CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW as LRESULT,
+                CDDS_ITEMPREPAINT if plugin::installed().get(d.nmcd.dwItemSpec).is_some_and(|p| !p.fits()) => {
+                    d.clrText = GetSysColor(COLOR_GRAYTEXT);
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    0
 }
 
 /// Remembers whether the plugin is on; false if that could not be saved.
@@ -189,7 +262,7 @@ unsafe fn remove(hwnd: HWND, p: &'static plugin::Plugin) {
 }
 
 unsafe fn removed(hwnd: HWND, p: &'static plugin::Plugin, ok: bool) {
-    fill_window(hwnd);
+    fill_list(hwnd);
     if ok {
         switch(hwnd, &p.id, true); // on again if it is ever installed again
     } else {
@@ -202,7 +275,6 @@ unsafe fn removed(hwnd: HWND, p: &'static plugin::Plugin, ok: bool) {
 }
 
 unsafe fn command(hwnd: HWND, id: i32) {
-    let all = plugin::installed();
     match id {
         IDOK | IDCANCEL => {
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -216,18 +288,9 @@ unsafe fn command(hwnd: HWND, id: i32) {
                 }
             }
         }
-        REMOVE.. => {
-            if let Some(p) = all.get((id - REMOVE) as usize) {
+        REMOVE => {
+            if let Some(p) = selected(hwnd) {
                 remove(hwnd, p);
-            }
-        }
-        ON.. => {
-            if let Some(p) = all.get((id - ON) as usize) {
-                let b = GetDlgItem(hwnd, id);
-                let on = SendMessageW(b, BM_GETCHECK, 0, 0) != 0;
-                if !switch(hwnd, &p.id, on) {
-                    SendMessageW(b, BM_SETCHECK, !on as usize, 0);
-                }
             }
         }
         _ => {}
@@ -237,7 +300,8 @@ unsafe fn command(hwnd: HWND, id: i32) {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COMMAND => command(hwnd, (wp & 0xFFFF) as i32),
-        WM_REFILL => fill_window(hwnd),
+        WM_NOTIFY => return notified(hwnd, lp as *const NMHDR),
+        WM_REFILL => fill_list(hwnd),
         WM_REMOVED => removed(hwnd, &*(lp as *const plugin::Plugin), wp != 0),
         // Back from Explorer, where a plugin may have been added.
         WM_ACTIVATE if wp & 0xFFFF != 0 => {

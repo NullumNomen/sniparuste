@@ -142,7 +142,7 @@ os = "windows"         # windows, macos, or "windows, macos"; optional
 timeout = 30           # seconds, optional
 ```
 
-The list of plugins is grouped by category. A plugin made only for another system is shown
+The list of plugins shows both. A plugin made only for another system is shown
 there but cannot be turned on.
 
 The program reads a PNG from standard input and writes UTF-8 text to standard output. Exit
