@@ -1284,6 +1284,96 @@ pub fn exercise(o: &mut Overlay) -> String {
     format!("annotations: {result}, slowest step {max:.1}ms, total {:.0}ms", t.elapsed().as_secs_f64() * 1e3)
 }
 
+/// Hovers, scrolls and clicks through windows and boxes; used by `--selftest`.
+pub fn hover(shot: Dib, mon: &[R], canvas: &Dib) -> Option<String> {
+    let mut shot = shot;
+    let (w, stride) = (R::new(600, 400, 2600, 1800), shot.w as usize);
+    let (panel, button) = (R::new(1000, 500, 2500, 1700), R::new(1200, 700, 1500, 760));
+    for (r, c) in [(w, 0xFFFFFF), (panel, 0xF3F3F3), (button, 0x0078D4)] {
+        for y in r.t..r.b {
+            shot.pixels_mut()[y as usize * stride..][r.l as usize..r.r as usize].fill(c);
+        }
+    }
+    let t = Instant::now();
+    let gray = snap::brightness(shot.pixels());
+    let gray_ms = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let edges = Edges::find(&gray, shot.w as usize, shot.h as usize, 1.5);
+    let find_ms = t.elapsed().as_secs_f64() * 1e3;
+    let count = edges.len();
+    let t = Instant::now();
+    let n = snap::windows().len();
+    let list_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    let mut o = Overlay::new(shot, (0, 0), true, mon, (100, 100), 1.5)?;
+    o.offer(vec![w]);
+    let mut bad = Vec::new();
+    o.mouse_move((1300, 730));
+    if o.scene.sel != Some(w) {
+        bad.push("window before the edges are known");
+    }
+    o.edges = Some(edges);
+    o.mouse_move((1301, 730));
+    if o.scene.sel != Some(button) || o.scene.handles {
+        bad.push("button");
+    }
+    for (step, want) in [(120, panel), (120, w), (120, mon[0]), (120, mon[0]), (-240, panel)] {
+        o.scroll(step);
+        if o.scene.sel != Some(want) {
+            bad.push("wheel");
+        }
+    }
+    o.mouse_move((2000, 1500));
+    let kept = o.scene.sel == Some(panel);
+    o.mouse_move((700, 1000));
+    if !kept || o.scene.sel != Some(w) {
+        bad.push("the chosen area is kept until the cursor leaves it");
+    }
+    o.mouse_move((1300, 730));
+    unsafe {
+        o.paint(canvas.dc);
+    }
+    o.mouse_down((1300, 730));
+    o.mouse_up((1300, 730));
+    if o.mode != Mode::Selected || o.scene.sel != Some(button) {
+        bad.push("click");
+    }
+    o.mouse_down((100, 100));
+    o.mouse_move((400, 300));
+    o.mouse_up((400, 300));
+    if o.scene.sel != Some(R::new(100, 100, 401, 301)) {
+        bad.push("free drag");
+    }
+    o.update(Mode::Idle, None);
+    let mut ms = Vec::new();
+    for i in 0..1000 {
+        let t = Instant::now();
+        o.mouse_move((300 + i * 3, 200 + i * 17 % 1800));
+        ms.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    let result = if bad.is_empty() { "all checks ok".into() } else { format!("FAILED {bad:?}") };
+    Some(format!(
+        "hover: {result}, step avg {:.2}ms, max {:.2}ms; brightness {gray_ms:.1}ms, {count} edges in {find_ms:.1}ms; {n} windows listed in {list_ms:.2}ms",
+        ms.iter().sum::<f64>() / ms.len() as f64,
+        ms.iter().fold(0f64, |a, b| a.max(*b)),
+    ))
+}
+
+/// Edges in the real screen: time, and a picture of what would be offered.
+pub fn edges_of(shot: &Dib) -> String {
+    let t = Instant::now();
+    let gray = snap::brightness(shot.pixels());
+    let e = Edges::find(&gray, shot.w as usize, shot.h as usize, 1.5);
+    let find = t.elapsed().as_secs_f64() * 1e3;
+    let (all, mut found, mut max) = (shot.bounds(), 0, 0f64);
+    for i in 0..1000 {
+        let t = Instant::now();
+        found += (!e.boxes((i * 7919 % all.r, i * 104729 % all.b), &all).is_empty()) as i32;
+        max = max.max(t.elapsed().as_secs_f64() * 1e3);
+    }
+    format!("real screen: {} edges in {find:.1}ms, boxes at {found} of 1000 points, slowest {max:.2}ms", e.len())
+}
+
 /// A long scribble, as with a fast mouse: time per step early and late.
 pub fn scribble(o: &mut Overlay, tool: Tool) -> String {
     if o.tool != Some(tool) {

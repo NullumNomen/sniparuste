@@ -81,6 +81,9 @@ pub fn run(dir: &str) {
     let t = Instant::now();
     let live = capture();
     let _ = writeln!(out, "real capture: ok={} {:?} {:.1}ms", live.is_some(), live.as_ref().map(|c| c.1), ms(t));
+    if let Some((d, _)) = &live {
+        let _ = writeln!(out, "{}", crate::overlay::edges_of(d));
+    }
     drop(live);
 
     let (big, small) = crate::app::window_icons();
@@ -139,6 +142,10 @@ pub fn run(dir: &str) {
             }
         }
     }
+
+    let line = crate::overlay::hover(fake_screen(), &mon, &canvas).expect("hover");
+    let _ = writeln!(out, "{line}");
+    picture(dir, "hover.png", &canvas);
 
     let shot = fake_screen();
     let mut times = Vec::new();
