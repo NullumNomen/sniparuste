@@ -3,7 +3,7 @@
 use crate::config::{self, parse_hotkey, Config, Dim};
 use crate::gdi::*;
 use crate::lang::{self, tr, trf};
-use crate::{export, log, overlay, pin, session, settings, superkey};
+use crate::{export, log, overlay, pin, plugin, session, settings, superkey};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
@@ -109,7 +109,7 @@ fn tip() -> String {
     trf!("Sniparuste  截图 {}", "Sniparuste  Snip: {}", config().snip_hotkey)
 }
 
-fn main_window() -> HWND {
+pub fn main_window() -> HWND {
     MAIN.load(Ordering::Relaxed) as HWND
 }
 
@@ -333,6 +333,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         superkey::WM_CANCEL => overlay::quick_end(None),
         WM_TIMER if wp == session::TIMER => session::save(),
         session::WM_LOADED => session::take_loaded(),
+        plugin::WM_DONE => plugin::deliver(),
         // Windows is shutting down and may end the process right after this.
         WM_ENDSESSION if wp != 0 => session::finish(),
         WM_COMMAND => command(hwnd, wp & 0xFFFF),
@@ -416,6 +417,7 @@ pub fn run() {
         resume_hotkeys();
         superkey::apply(hwnd, config().super_key.bit());
         session::start(hwnd, config().restore_pins);
+        std::thread::spawn(plugin::all); // so the first screenshot need not wait for it
         log::write(&format!("started, desktop {:?}", virtual_screen()));
 
         let mut m: MSG = std::mem::zeroed();

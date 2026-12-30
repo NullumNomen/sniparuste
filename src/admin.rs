@@ -5,7 +5,8 @@ use crate::gdi::wide;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::AppLocker::*;
+use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows_sys::Win32::Security::*;
 use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows_sys::Win32::System::Threading::*;
@@ -49,6 +50,36 @@ pub fn user_sid() -> Option<String> {
         let r = String::from_utf16(std::slice::from_raw_parts(s, n)).ok();
         LocalFree(s as _);
         r
+    }
+}
+
+/// A token for programs that should run without the full rights we may have.
+/// The caller closes it.
+pub fn normal_token() -> Option<HANDLE> {
+    unsafe {
+        let (mut level, mut token, mut sid) = (null_mut(), null_mut(), null_mut());
+        if SaferCreateLevel(SAFER_SCOPEID_USER, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, &mut level, null()) == 0 {
+            return None;
+        }
+        let ok = SaferComputeTokenFromLevel(level, null_mut(), &mut token, 0, null_mut()) != 0;
+        SaferCloseLevel(level);
+        if !ok {
+            return None;
+        }
+        // The level drops the groups and privileges, but not the integrity.
+        // 0x20 is SE_GROUP_INTEGRITY.
+        let mut ok = ConvertStringSidToSidW(wide("S-1-16-8192").as_ptr(), &mut sid) != 0;
+        if ok {
+            let label = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: 0x20 } };
+            let size = std::mem::size_of_val(&label) as u32 + GetLengthSid(sid);
+            ok = SetTokenInformation(token, TokenIntegrityLevel, &label as *const _ as _, size) != 0;
+            LocalFree(sid);
+        }
+        if !ok {
+            CloseHandle(token);
+            return None;
+        }
+        Some(token)
     }
 }
 

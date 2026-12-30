@@ -41,6 +41,7 @@ Sniparuste talks to Win32 and GDI directly and repaints only the pixels that cha
 - ✏️ **Annotate** – shapes, arrows, pen, mosaic, text and numbered markers, with undo and redo.
 - 🎨 **Pick colors** – a magnifier shows the pixel under the cursor; press <kbd>C</kbd> to copy its hex code.
 - ↩️ **Restore** – pins return after a restart, right where they were. Closed one by mistake? Bring it back from the tray menu.
+- 🧩 **Plugins** – add text recognition only if you want it. See [Plugins](#plugins).
 - 🌐 **Two languages** – English and Simplified Chinese. Follows Windows, or choose one in Settings.
 - 🚀 **Start with Windows** – optional, one check box in Settings.
 - 📦 **Portable** – one file, no installer, no runtime to install.
@@ -112,6 +113,41 @@ It is off by default. Put the program in `C:\Program Files\Sniparuste` first, so
 programs cannot replace it. Together with **Start with Windows** it uses a scheduled task,
 which avoids a prompt at every sign-in.
 
+## Plugins
+
+A plugin gets the selected picture and returns text, which goes to the clipboard. It adds a
+button to the snipping toolbar and an entry to the menu of pins.
+
+| Plugin | What it does |
+| :-- | :-- |
+| [ocr-windows](https://github.com/NullumNomen/sniparuste-plugins/tree/main/ocr-windows) | Text recognition with the engine built into Windows. Nothing leaves your computer. |
+
+More may follow in [sniparuste-plugins](https://github.com/NullumNomen/sniparuste-plugins).
+
+Unpack a plugin next to `sniparuste.exe`, so that you get `plugins\<name>\plugin.toml`, and
+restart Sniparuste.
+
+<details>
+<summary><b>Writing your own</b></summary>
+
+Put a folder with your program and this `plugin.toml` into `plugins`:
+
+```toml
+api = 1
+name = "My plugin"
+name_zh = "我的插件"   # optional
+run = "my-plugin.exe"  # .exe, .cmd or .bat in the same folder
+timeout = 30           # seconds, optional
+```
+
+The program reads a PNG from standard input and writes UTF-8 text to standard output. Exit
+code 0 copies the text; after any other code it is shown as an error. Up to four plugins are loaded.
+
+Plugins are ordinary programs, so install only those you trust. They get no administrator
+rights, even if Sniparuste runs as administrator.
+
+</details>
+
 ## Build from source
 
 You need [Rust](https://rustup.rs) and the Visual Studio Build Tools with the C++ workload.
@@ -142,7 +178,6 @@ and <kbd>Esc</kbd>, and follows the mouse only while that modifier is held. Noth
 
 - [ ] macOS version
 - [x] English user interface
-- [ ] Annotating pinned images
 
 ---
 

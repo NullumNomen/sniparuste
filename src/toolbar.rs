@@ -4,6 +4,7 @@ use crate::annot::{ellipse, Mask};
 use crate::gdi::*;
 use crate::geom::R;
 use crate::lang::tr;
+use crate::plugin;
 
 pub const ACCENT: u32 = 0x1F8BFF;
 pub const PANEL: u32 = 0x22262B;
@@ -17,6 +18,8 @@ pub enum Action {
     Copy,
     Save,
     Cancel,
+    /// Hands the picture to a plugin.
+    Run(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -59,6 +62,7 @@ impl Btn {
             Btn::Act(Action::Save) => tr("保存  S", "Save  S"),
             Btn::Act(Action::Pin) => tr("贴图  T", "Pin  T"),
             Btn::Act(Action::Copy) => tr("复制  Enter", "Copy  Enter"),
+            Btn::Act(Action::Run(i)) => plugin::all().get(i).map_or("", |p| p.label()),
             Btn::Ellipse(false) => tr("矩形", "Rectangle"),
             Btn::Ellipse(true) => tr("椭圆", "Ellipse"),
             Btn::Brush(true) => tr("涂抹", "Brush"),
@@ -100,7 +104,7 @@ pub struct Layout {
 }
 
 /// One row of actions, plus a row of options while a tool is active.
-pub fn layout(tool: Option<Tool>, scale: f32) -> Layout {
+pub fn layout(tool: Option<Tool>, scale: f32, plugins: usize) -> Layout {
     let px = |v: f32| (v * scale).round() as i32;
     let (cell, gap, pad) = (px(34.0), px(9.0), px(4.0));
     let mut l = Layout { items: Vec::new(), lines: Vec::new(), w: 0, h: 0 };
@@ -118,6 +122,10 @@ pub fn layout(tool: Option<Tool>, scale: f32) -> Layout {
     let mut x = pad;
     row(&mut x, pad, cell, &TOOLS.map(Btn::Tool), false);
     row(&mut x, pad, cell, &[Btn::Undo, Btn::Redo], false);
+    if plugins > 0 {
+        let all: Vec<_> = (0..plugins).map(|i| Btn::Act(Action::Run(i))).collect();
+        row(&mut x, pad, cell, &all, false);
+    }
     row(&mut x, pad, cell, &[Action::Cancel, Action::Save, Action::Pin, Action::Copy].map(Btn::Act), true);
     let w = x + pad;
     let mut h = cell + 2 * pad;
@@ -229,6 +237,15 @@ fn icon(d: &mut Dib, r: &R, b: Btn, ink: u32, scale: f32) {
             path(&square(8.5, 8.5, 20.0, 20.0));
             path(&[(4.0, 15.5), (4.0, 4.0), (15.5, 4.0)]);
         }
+        Btn::Act(Action::Run(_)) => {
+            // Lines of text in a viewfinder.
+            for (x, y, dx, dy) in [(3.5, 3.5, 1.0, 1.0), (20.5, 3.5, -1.0, 1.0), (3.5, 20.5, 1.0, -1.0), (20.5, 20.5, -1.0, -1.0)] {
+                path(&[(x + 4.5 * dx, y), (x, y), (x, y + 4.5 * dy)]);
+            }
+            for (y, end) in [(8.5, 16.5), (12.0, 16.5), (15.5, 13.0)] {
+                path(&[(7.5, y), (end, y)]);
+            }
+        }
         Btn::Ellipse(false) => path(&square(4.0, 6.0, 20.0, 18.0)),
         Btn::Brush(false) => {
             // A dashed rectangle.
@@ -266,7 +283,7 @@ mod tests {
     fn buttons_fit_and_never_overlap() {
         for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
             for tool in std::iter::once(None).chain(TOOLS.map(Some)) {
-                let l = layout(tool, scale);
+                let l = layout(tool, scale, 2);
                 let all = R::new(0, 0, l.w, l.h);
                 for (i, (a, b)) in l.items.iter().enumerate() {
                     assert_eq!(a.intersect(&all), *a, "{b:?} at {scale}");

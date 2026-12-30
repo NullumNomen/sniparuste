@@ -6,7 +6,7 @@ use crate::gdi::{self, *};
 use crate::geom::{zoom_origin, R};
 use crate::lang::tr;
 use crate::session::{self, State};
-use crate::{app, dialog, export};
+use crate::{app, dialog, export, plugin};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
@@ -547,6 +547,8 @@ const FLIP_H: usize = 12;
 const FLIP_V: usize = 13;
 const GRAY: usize = 14;
 const INVERT: usize = 15;
+/// Plugins follow from here.
+const PLUGIN: usize = 100;
 
 unsafe fn item(m: HMENU, id: usize, s: &str, flags: u32) {
     AppendMenuW(m, MF_STRING | flags, id, wide(s).as_ptr());
@@ -567,6 +569,9 @@ unsafe fn build_menu(hwnd: HWND) -> Option<HMENU> {
     item(m, COPY, tr("复制\tCtrl+C", "Copy\tCtrl+C"), 0);
     item(m, SAVE, tr("保存\tCtrl+S", "Save\tCtrl+S"), 0);
     item(m, SAVE_AS, tr("另存为...\tCtrl+Shift+S", "Save as...\tCtrl+Shift+S"), 0);
+    for (i, p) in plugin::all().iter().enumerate() {
+        item(m, PLUGIN + i, p.label(), 0);
+    }
     AppendMenuW(m, MF_SEPARATOR, 0, null());
     item(m, TOPMOST, tr("保持最上", "Always on top"), check(topmost));
     item(m, e as usize, tr("图像处理", "Edit image"), MF_POPUP);
@@ -592,6 +597,9 @@ unsafe fn command(hwnd: HWND, id: usize) {
             }
         }
         CLOSE => close(hwnd),
+        PLUGIN.. => {
+            with(hwnd, |p| plugin::run(id - PLUGIN, p.source()));
+        }
         LEFT => turn(hwnd, Turn::Left),
         RIGHT => turn(hwnd, Turn::Right),
         FLIP_H => turn(hwnd, Turn::FlipH),

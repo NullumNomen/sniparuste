@@ -10,7 +10,7 @@ use crate::geom::*;
 use crate::lang::tr;
 use crate::toolbar::{self, Action, Btn, Layout, State, Style, Tool, ACCENT, INK, PANEL, TOOLS};
 use crate::snap::{self, Edges};
-use crate::{app, export, log, pin};
+use crate::{app, export, log, pin, plugin};
 use std::cell::Cell;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -116,7 +116,7 @@ impl Overlay {
     pub fn new(shot: Dib, origin: (i32, i32), dim: bool, mons: &[R], cur: (i32, i32), scale: f32) -> Option<Overlay> {
         let px = |v: f32| (v * scale).round() as i32;
         let cell = px(8.0);
-        let layout = toolbar::layout(None, scale);
+        let layout = toolbar::layout(None, scale, plugin::all().len());
         let style = STYLE.get();
         let state = State { tool: None, style, can_undo: false, can_redo: false };
         Some(Overlay {
@@ -433,7 +433,7 @@ impl Overlay {
 
     /// Redraws the toolbar after a tool, style or history change.
     fn refresh_bar(&mut self) {
-        self.layout = toolbar::layout(self.tool, self.scale);
+        self.layout = toolbar::layout(self.tool, self.scale, plugin::all().len());
         let state = State {
             tool: self.tool,
             style: self.style,
@@ -965,6 +965,7 @@ unsafe fn finish(hwnd: HWND, action: Action) {
                 }
             }
             Action::Save => export::save(&img, app::config().save_dir(), app::save_done),
+            Action::Run(i) => plugin::run(i, &img),
             Action::Cancel => {}
         }
     }

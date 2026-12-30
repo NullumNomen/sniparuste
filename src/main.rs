@@ -15,6 +15,7 @@ mod lang;
 mod log;
 mod overlay;
 mod pin;
+mod plugin;
 mod selftest;
 mod session;
 mod settings;
