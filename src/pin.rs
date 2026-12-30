@@ -6,7 +6,9 @@ use crate::gdi::{self, *};
 use crate::geom::{zoom_origin, R};
 use crate::lang::tr;
 use crate::session::{self, Pixels, State};
-use crate::{app, dialog, export, log, plugin};
+use crate::annot::Shape;
+use crate::toolbar::Action;
+use crate::{app, dialog, export, log, overlay, plugin};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
 use std::thread::JoinHandle;
@@ -116,6 +118,18 @@ impl Pin {
             StretchBlt(d.dc, 0, 0, w, h, s.dc, 0, 0, s.w, s.h, SRCCOPY);
         }
         Some(d)
+    }
+
+    unsafe fn draw(&self, dc: HDC, c: &R) {
+        let s = self.source();
+        if (c.w(), c.h()) == (s.w, s.h) {
+            blit(dc, c, s, 0, 0);
+        } else if let Some(d) = self.scaled.as_ref().filter(|d| (d.w, d.h) == (c.w(), c.h())) {
+            blit(dc, c, d, 0, 0);
+        } else {
+            SetStretchBltMode(dc, COLORONCOLOR);
+            StretchBlt(dc, c.l, c.t, c.w(), c.h(), s.dc, 0, 0, s.w, s.h, SRCCOPY);
+        }
     }
 
     fn turn(&mut self, op: Turn) -> bool {
@@ -439,17 +453,67 @@ unsafe fn paint(hwnd: HWND) {
         IntersectClipRect(dc, inner.l, inner.t, inner.r, inner.b);
     }
     with(hwnd, |p| {
-        let s = p.source();
-        if (c.w(), c.h()) == (s.w, s.h) {
-            blit(dc, &c, s, 0, 0);
-        } else if let Some(d) = p.scaled.as_ref().filter(|d| (d.w, d.h) == (c.w(), c.h())) {
-            blit(dc, &c, d, 0, 0);
-        } else {
-            SetStretchBltMode(dc, COLORONCOLOR);
-            StretchBlt(dc, 0, 0, c.w(), c.h(), s.dc, 0, 0, s.w, s.h, SRCCOPY);
-        }
+        p.draw(dc, &c);
     });
     EndPaint(hwnd, &ps);
+}
+
+/// Where a pin is on screen.
+pub fn place_of(hwnd: HWND) -> R {
+    unsafe { window_rect(hwnd) }
+}
+
+/// Paints the picture of a pin into `r`.
+pub fn draw_into(hwnd: HWND, dc: HDC, r: &R) {
+    unsafe {
+        with(hwnd, |p| p.draw(dc, r));
+    }
+}
+
+/// Draws `shapes`, made while the pin was shown at `at`, on its picture.
+/// Color effects become part of the picture, so that they spare the shapes.
+pub fn annotate(hwnd: HWND, shapes: &[Shape], at: &R) {
+    // The tray menu may have closed it in the meantime.
+    if shapes.is_empty() || !all().contains(&hwnd) {
+        return;
+    }
+    unsafe {
+        let ok = with(hwnd, |p| {
+            let Some(mut d) = p.source().crop(&p.source().bounds()) else { return false };
+            let k = d.w as f32 / at.w().max(1) as f32;
+            let all = d.bounds();
+            for s in shapes {
+                s.moved_into((at.l, at.t), k).draw(&mut d, p.source(), &all);
+            }
+            p.img = d;
+            p.id = session::new_id();
+            (p.gray, p.invert) = (false, false);
+            p.rebuild_fx();
+            true
+        });
+        if ok != Some(true) {
+            return app::notify(tr("操作失败", "Something went wrong"), tr("内存不足。", "Out of memory."));
+        }
+        smooth(hwnd);
+        UpdateWindow(hwnd);
+        session::changed();
+    }
+}
+
+/// After annotating: does what was asked for and takes the keyboard back.
+pub fn end_annotating(hwnd: HWND, action: Action) {
+    if !all().contains(&hwnd) {
+        return;
+    }
+    unsafe {
+        SetForegroundWindow(hwnd);
+        match action {
+            Action::Copy => command(hwnd, COPY),
+            Action::Save => command(hwnd, SAVE),
+            Action::Run(i) => command(hwnd, PLUGIN + i),
+            Action::Pin | Action::Cancel => {}
+        }
+    }
 }
 
 /// Resizes the window to match the pin's state, with its corner at (x, y).
@@ -653,6 +717,7 @@ const FLIP_H: usize = 12;
 const FLIP_V: usize = 13;
 const GRAY: usize = 14;
 const INVERT: usize = 15;
+const ANNOTATE: usize = 16;
 /// Plugins follow from here.
 const PLUGIN: usize = 100;
 
@@ -665,6 +730,7 @@ unsafe fn build_menu(hwnd: HWND) -> Option<HMENU> {
     let (gray, invert, topmost) = with(hwnd, |p| (p.gray, p.invert, p.topmost))?;
     let check = |on: bool| if on { MF_CHECKED } else { 0 };
     let e = CreatePopupMenu();
+    item(e, ANNOTATE, tr("标注\t空格", "Annotate\tSpace"), 0);
     item(e, LEFT, tr("向左旋转", "Rotate left"), 0);
     item(e, RIGHT, tr("向右旋转", "Rotate right"), 0);
     item(e, FLIP_H, tr("水平翻转", "Flip horizontally"), 0);
@@ -703,6 +769,10 @@ unsafe fn command(hwnd: HWND, id: usize) {
             }
         }
         CLOSE => close(hwnd),
+        ANNOTATE => {
+            smooth(hwnd); // zooming may not have settled yet
+            overlay::annotate(hwnd);
+        }
         PLUGIN.. => {
             with(hwnd, |p| plugin::run(id - PLUGIN, p.source()));
         }
@@ -785,6 +855,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_TIMER if wp == TIMER_SMOOTH => smooth(hwnd),
         WM_TIMER if wp == TIMER_FLASH => flash(hwnd),
+        // Held down, it would open and close the toolbar all the time.
+        WM_KEYDOWN if wp as u16 == VK_SPACE => {
+            if lp & 1 << 30 == 0 {
+                command(hwnd, ANNOTATE);
+            }
+        }
         WM_KEYDOWN => key(hwnd, wp as u16),
         WM_DISPLAYCHANGE => rescue(hwnd),
         // Pins stay pixel exact, so ignore the size Windows suggests.

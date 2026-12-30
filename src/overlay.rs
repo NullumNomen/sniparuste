@@ -99,6 +99,8 @@ pub struct Overlay {
     quick: bool,
     /// Pins and copies as soon as something is selected.
     pin: bool,
+    /// The pin being annotated and where it is in `shot`.
+    edit: Option<(HWND, R)>,
     /// Scratch bitmap for blending one round handle.
     knob: Dib,
     paints: u32,
@@ -156,6 +158,7 @@ impl Overlay {
             locked: None,
             quick: false,
             pin: false,
+            edit: None,
             knob: Dib::new(2 * (px(5.0) + 1), 2 * (px(5.0) + 1))?,
             shot,
             paints: 0,
@@ -303,7 +306,7 @@ impl Overlay {
         let new = Scene {
             sel,
             // On a very small selection the handles would hide the content.
-            handles: !matches!(mode, Mode::Idle | Mode::Pressed(_)) && sel.is_some_and(|s| s.w().min(s.h()) >= 3 * self.knob.w),
+            handles: self.edit.is_none() && !matches!(mode, Mode::Idle | Mode::Pressed(_)) && sel.is_some_and(|s| s.w().min(s.h()) >= 3 * self.knob.w),
             mag: magnify.then(|| place_magnifier(self.cursor, self.mag.w, self.mag.h, self.px(20.0), &mon)),
             bar,
             tip: bar.filter(|_| self.hover.is_some() || self.note.is_some()).map(|r| {
@@ -315,7 +318,7 @@ impl Overlay {
                 let l = self.cursor.0 - w / 2;
                 R::new(l, t, l + w, t + h).shift_into(&mon)
             }),
-            label: sel.map(|s| {
+            label: sel.filter(|_| self.edit.is_none()).map(|s| {
                 let (w, h) = (self.label.w, self.label.h);
                 let t = if s.t - gap - h >= 0 { s.t - gap - h } else { s.t + gap };
                 R::new(s.l, t, s.l + w, t + h).shift_into(&self.shot.bounds())
@@ -325,7 +328,10 @@ impl Overlay {
             if new.mag.is_some() {
                 self.draw_magnifier();
             }
-            if let Some(s) = self.note.as_deref().or(self.hover.map(Btn::hint)) {
+            if let Some(s) = self.note.as_deref().or(self.hover.map(|b| match b {
+                Btn::Act(Action::Pin) if self.edit.is_some() => tr("完成  空格", "Done  Space"),
+                b => b.hint(),
+            })) {
                 fill(self.tip.dc, &self.tip.bounds(), 0x3A4049);
                 text(self.tip.dc, &self.font, &self.tip.bounds(), s, INK);
             }
@@ -667,7 +673,10 @@ impl Overlay {
     }
 
     fn touched(&self, p: (i32, i32)) -> u8 {
-        self.scene.sel.map_or(0, |s| hit(&s, p, self.px(7.0)))
+        match (self.scene.sel, self.edit) {
+            (Some(s), Some(_)) => if s.contains(p) { INSIDE } else { 0 },
+            (s, _) => s.map_or(0, |s| hit(&s, p, self.px(7.0))),
+        }
     }
 
     pub fn mouse_down(&mut self, p: (i32, i32)) -> Option<Action> {
@@ -688,6 +697,10 @@ impl Overlay {
             if let Some(t) = self.tool.filter(|_| part == INSIDE) {
                 self.begin(t, p);
                 return None;
+            }
+            if self.edit.is_some() {
+                // Clicking elsewhere ends it, like clicking into another window.
+                return (part == 0).then_some(Action::Pin);
             }
             // Starting a new selection would throw the annotations away.
             if part == 0 && (self.tool.is_some() || !self.shapes.is_empty()) {
@@ -774,7 +787,7 @@ impl Overlay {
     }
 
     fn nudge(&mut self, dx: i32, dy: i32, grow: bool) {
-        let (Mode::Selected, Some(s)) = (self.mode, self.scene.sel) else { return };
+        let (Mode::Selected, Some(s), None) = (self.mode, self.scene.sel, self.edit) else { return };
         let all = self.shot.bounds();
         let n = if grow {
             resize(&s, RIGHT | BOTTOM, ((s.r + dx).max(s.l + 1), (s.b + dy).max(s.t + 1)), &all)
@@ -796,10 +809,10 @@ impl Overlay {
         }
         let idle = self.tool.is_none() && self.shapes.is_empty();
         match self.touched(self.cursor) {
-            0 => if idle { IDC_CROSS } else { IDC_ARROW },
+            0 => if idle && self.edit.is_none() { IDC_CROSS } else { IDC_ARROW },
             INSIDE if self.tool == Some(Tool::Text) => IDC_IBEAM,
             INSIDE if self.tool.is_some() => IDC_CROSS,
-            INSIDE => IDC_SIZEALL,
+            INSIDE => if self.edit.is_some() { IDC_ARROW } else { IDC_SIZEALL },
             e if e == LEFT || e == RIGHT => IDC_SIZEWE,
             e if e == TOP || e == BOTTOM => IDC_SIZENS,
             e if e == LEFT | TOP || e == RIGHT | BOTTOM => IDC_SIZENWSE,
@@ -870,6 +883,29 @@ pub fn start(dim: bool, snap: bool, quick: Option<(i32, i32)>, pin: bool) {
     }
 }
 
+/// Opens the toolbar on a pin.
+pub fn annotate(pin: HWND) {
+    if is_open() {
+        return;
+    }
+    let Some((shot, v)) = capture() else { return log::write("capture failed") };
+    let at = pin::place_of(pin).offset(-v.l, -v.t);
+    let sel = at.intersect(&shot.bounds());
+    if sel.is_empty() {
+        return;
+    }
+    // The pin itself may be translucent or partly covered.
+    pin::draw_into(pin, shot.dc, &at);
+    let scale = scale_at(((sel.l + sel.r) / 2 + v.l, (sel.t + sel.b) / 2 + v.t));
+    let Some(mut o) = Overlay::new(shot, (v.l, v.t), false, &monitors(), cursor(), scale) else {
+        return log::write("overlay: out of memory");
+    };
+    o.edit = Some((pin, at));
+    if !open(o, v) {
+        log::write("overlay: window creation failed");
+    }
+}
+
 /// The button came up at `at`, or the quick pin was cancelled.
 pub fn quick_end(at: Option<(i32, i32)>) {
     let hwnd = CURRENT.get();
@@ -922,8 +958,16 @@ fn open(o: Overlay, v: R) -> bool {
             let p = (*o).cursor;
             (*o).mouse_down(p);
         } else {
-            let t = (*o).target();
-            (*o).update(Mode::Idle, t);
+            match (*o).edit {
+                Some((_, at)) => {
+                    let s = at.intersect(&(*o).shot.bounds());
+                    (*o).update(Mode::Selected, Some(s));
+                }
+                None => {
+                    let t = (*o).target();
+                    (*o).update(Mode::Idle, t);
+                }
+            }
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, o as isize);
         CURRENT.set(hwnd);
@@ -949,6 +993,13 @@ unsafe fn with<T>(hwnd: HWND, f: impl FnOnce(&mut Overlay) -> T) -> Option<T> {
 unsafe fn finish(hwnd: HWND, action: Action) {
     let t = Instant::now();
     with(hwnd, |o| o.commit()); // text still being typed counts too
+    if let Some(Some((pin, at, shapes))) = with(hwnd, |o| o.edit.map(|(p, at)| (p, at, std::mem::take(&mut o.shapes)))) {
+        if action != Action::Cancel {
+            pin::annotate(pin, &shapes, &at);
+        }
+        DestroyWindow(hwnd);
+        return pin::end_annotating(pin, action);
+    }
     let mut to_copy = None;
     if action != Action::Cancel {
         let Some(Some((r, o))) = with(hwnd, |o| o.scene.sel.map(|s| (s, o.origin))) else { return };
@@ -988,6 +1039,12 @@ unsafe fn finish(hwnd: HWND, action: Action) {
     if let Some(h) = to_copy {
         pin::copy_new(h);
     }
+}
+
+/// Drops a snip, but keeps what was drawn on a pin.
+unsafe fn give_up(hwnd: HWND) {
+    let edit = with(hwnd, |o| o.edit.is_some()) == Some(true);
+    finish(hwnd, if edit { Action::Pin } else { Action::Cancel });
 }
 
 unsafe fn key(hwnd: HWND, vk: u16) {
@@ -1034,7 +1091,11 @@ unsafe fn key(hwnd: HWND, vk: u16) {
             }
         }
         0x41 if ctrl => {
-            with(hwnd, |o| o.update(Mode::Selected, Some(o.monitor(o.cursor))));
+            with(hwnd, |o| {
+                if o.edit.is_none() {
+                    o.update(Mode::Selected, Some(o.monitor(o.cursor)));
+                }
+            });
         }
         VK_LEFT => {
             with(hwnd, |o| o.nudge(-1, 0, shift));
@@ -1120,7 +1181,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let p = point(lp);
             let copy = msg == WM_LBUTTONDBLCLK
-                && with(hwnd, |o| o.tool.is_none() && o.button_at(p).is_none() && o.touched(p) == INSIDE)
+                && with(hwnd, |o| o.edit.is_none() && o.tool.is_none() && o.button_at(p).is_none() && o.touched(p) == INSIDE)
                     == Some(true);
             if copy {
                 finish(hwnd, Action::Copy);
@@ -1168,6 +1229,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if o.leave_tool() {
                     return true;
                 }
+                if o.edit.is_some() {
+                    return false;
+                }
                 o.shapes.clear();
                 o.undone.clear();
                 let had = o.mode != Mode::Idle;
@@ -1177,9 +1241,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 had
             });
             if cleared != Some(true) {
-                finish(hwnd, Action::Cancel);
+                give_up(hwnd);
             }
             sync_ime(hwnd);
+        }
+        // Not when it is still held down from opening the toolbar.
+        WM_KEYDOWN if wp as u16 == VK_SPACE && with(hwnd, |o| o.edit.is_some() && !o.is_typing()) == Some(true) => {
+            if lp & 1 << 30 == 0 {
+                finish(hwnd, Action::Pin);
+            }
         }
         WM_KEYDOWN => {
             key(hwnd, wp as u16);
@@ -1187,8 +1257,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         // The frozen picture no longer matches the desktop: give up cleanly.
         WM_DISPLAYCHANGE => {
-            log::write("display changed during snip, cancelled");
-            finish(hwnd, Action::Cancel);
+            log::write("display changed during snip");
+            give_up(hwnd);
         }
         WM_EDGES => {
             with(hwnd, |o| o.take_edges());

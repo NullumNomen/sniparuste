@@ -272,6 +272,31 @@ impl Shape {
         R::new(x, b - line, x + (self.size as i32 / 12).max(1), b)
     }
 
+    /// This shape for a picture that was shown at `at` while drawing, where one
+    /// pixel on screen is `k` pixels of the picture.
+    pub fn moved_into(&self, at: (i32, i32), k: f32) -> Shape {
+        let map = |v: i32, o: i32, part: f32| (((v - o) as f32 + part) * k).floor() as i32;
+        let mut s = self.clone();
+        s.size = (s.size * k).max(1.0);
+        match s.kind {
+            Kind::Mosaic => {
+                // Covers every pixel that was covered on screen.
+                let b = self.bounds();
+                let end = |v: i32, o: i32| (((v - o) as f32 * k).ceil() as i32) - 1;
+                s.pts = vec![(map(b.l, at.0, 0.0), map(b.t, at.1, 0.0)), (end(b.r, at.0), end(b.b, at.1))];
+            }
+            Kind::Text => s.pts[0] = (map(s.pts[0].0, at.0, 0.0), map(s.pts[0].1, at.1, 0.0)),
+            _ => s.pts.iter_mut().for_each(|p| *p = (map(p.0, at.0, 0.5), map(p.1, at.1, 0.5))),
+        }
+        if matches!(s.kind, Kind::Mosaic | Kind::Smear) {
+            s.size = s.size.max(8.0); // text stays readable under smaller blocks
+        }
+        if s.kind == Kind::Text {
+            s.remeasure();
+        }
+        s
+    }
+
     /// Too small to have been drawn on purpose.
     pub fn is_stray(&self) -> bool {
         let (a, b) = (self.pts[0], self.pts[self.pts.len() - 1]);
@@ -349,6 +374,20 @@ impl Shape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_into_a_picture() {
+        let shape = |kind, size: f32, pts: &[(i32, i32)]| Shape { kind, color: 0, size, pts: pts.to_vec(), text: String::new(), extent: (0, 0) };
+        let pen = shape(Kind::Pen, 3.0, &[(110, 60), (119, 69)]);
+        let same = pen.moved_into((100, 50), 1.0);
+        assert_eq!((same.size, same.pts), (3.0, vec![(10, 10), (19, 19)]));
+        assert_eq!(pen.moved_into((100, 50), 2.0).pts, [(21, 21), (39, 39)]);
+        // All of the 20 x 20 pixels on screen, whatever the direction.
+        let m = shape(Kind::Mosaic, 8.0, &[(119, 69), (100, 50)]).moved_into((100, 50), 3.0);
+        assert_eq!((m.bounds(), m.size), (R::new(0, 0, 60, 60), 24.0));
+        let m = shape(Kind::Mosaic, 8.0, &[(101, 51), (110, 60)]).moved_into((100, 50), 0.25);
+        assert_eq!((m.bounds(), m.size), (R::new(0, 0, 3, 3), 8.0));
+    }
 
     fn shape(kind: Kind, pts: &[(i32, i32)], size: f32) -> Shape {
         let mut s = Shape { kind, color: 0xFF0000, size, pts: pts.to_vec(), text: "7".into(), extent: (0, 0) };
