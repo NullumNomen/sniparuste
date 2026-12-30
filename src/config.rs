@@ -57,6 +57,9 @@ pub struct Config {
     pub save_dir: String,
     pub pin_border: bool,
     pub pin_shadow: bool,
+    pub restore_pins: bool,
+    /// Ask for administrator rights on every start.
+    pub admin: bool,
     pub language: Language,
 }
 
@@ -71,6 +74,8 @@ impl Default for Config {
             save_dir: String::new(),
             pin_border: true,
             pin_shadow: true,
+            restore_pins: true,
+            admin: false,
             language: Language::Auto,
         }
     }
@@ -111,6 +116,12 @@ pin_border = {}
 # 贴图四周是否带发光阴影
 pin_shadow = {}
 
+# 启动时恢复上次的贴图（贴图会以 PNG 保存在本机，不加密）
+restore_pins = {}
+
+# 以管理员身份运行
+admin = {}
+
 # 界面语言：auto（跟随 Windows）/ zh / en
 language = "{language}"
 "#,
@@ -119,7 +130,9 @@ language = "{language}"
         c.snap,
         q(&c.save_dir),
         c.pin_border,
-        c.pin_shadow
+        c.pin_shadow,
+        c.restore_pins,
+        c.admin
     )
 }
 
@@ -305,6 +318,8 @@ mod tests {
             save_dir: r#"D:\截图's "new" \u0041"#.into(),
             pin_border: false,
             pin_shadow: false,
+            restore_pins: false,
+            admin: true,
             language: Language::En,
             ..Config::default()
         };

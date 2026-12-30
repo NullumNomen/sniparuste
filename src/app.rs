@@ -3,7 +3,7 @@
 use crate::config::{self, parse_hotkey, Config, Dim};
 use crate::gdi::*;
 use crate::lang::{self, tr, trf};
-use crate::{export, log, overlay, pin, settings, superkey};
+use crate::{export, log, overlay, pin, session, settings, superkey};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
@@ -87,6 +87,7 @@ pub fn resume_hotkeys() {
 
 pub fn apply_config(c: Config) {
     superkey::apply(main_window(), c.super_key.bit());
+    session::enable(main_window(), c.restore_pins);
     set_config(c);
     pin::apply_config();
     unsafe {
@@ -94,6 +95,13 @@ pub fn apply_config(c: Config) {
         d.uFlags = NIF_TIP;
         set_text(&mut d.szTip, &tip());
         Shell_NotifyIconW(NIM_MODIFY, &d);
+    }
+}
+
+/// Ends the program as if from the tray menu.
+pub fn quit() {
+    unsafe {
+        PostMessageW(main_window(), WM_COMMAND, 8, 0);
     }
 }
 
@@ -323,6 +331,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         superkey::WM_DOWN => snip(Some(point(lp))),
         superkey::WM_UP => overlay::quick_end(Some(point(lp))),
         superkey::WM_CANCEL => overlay::quick_end(None),
+        WM_TIMER if wp == session::TIMER => session::save(),
+        session::WM_LOADED => session::take_loaded(),
+        // Windows is shutting down and may end the process right after this.
+        WM_ENDSESSION if wp != 0 => session::finish(),
         WM_COMMAND => command(hwnd, wp & 0xFFFF),
         WM_TRAY => match lp as u32 {
             WM_LBUTTONUP => snip(None),
@@ -340,6 +352,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             Shell_NotifyIconW(NIM_MODIFY, &d);
         }
         WM_DESTROY => {
+            session::finish();
             Shell_NotifyIconW(NIM_DELETE, &tray_data());
             PostQuitMessage(0);
         }
@@ -382,6 +395,8 @@ pub fn run() {
         }
         MAIN.store(hwnd as isize, Ordering::Relaxed);
         TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
+        // Explorer has fewer rights than an elevated instance.
+        ChangeWindowMessageFilterEx(hwnd, TASKBAR_CREATED.load(Ordering::Relaxed), MSGFLT_ALLOW, null_mut());
         add_tray();
 
         SetWinEventHook(
@@ -400,6 +415,7 @@ pub fn run() {
         }
         resume_hotkeys();
         superkey::apply(hwnd, config().super_key.bit());
+        session::start(hwnd, config().restore_pins);
         log::write(&format!("started, desktop {:?}", virtual_screen()));
 
         let mut m: MSG = std::mem::zeroed();

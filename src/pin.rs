@@ -5,6 +5,7 @@ use crate::fx::{self, Turn};
 use crate::gdi::{self, *};
 use crate::geom::{zoom_origin, R};
 use crate::lang::tr;
+use crate::session::{self, State};
 use crate::{app, dialog, export};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
@@ -23,6 +24,8 @@ const KEEP_PIXELS: i64 = 48_000_000;
 
 struct Pin {
     img: Dib,
+    /// Number of `img` on disk; a changed image gets a new one.
+    id: u64,
     /// `img` with the color effects applied, when any is on.
     fx: Option<Dib>,
     gray: bool,
@@ -45,6 +48,7 @@ impl Pin {
     fn new(img: Dib) -> Pin {
         Pin {
             img,
+            id: session::new_id(),
             fx: None,
             gray: false,
             invert: false,
@@ -100,6 +104,7 @@ impl Pin {
         let Some(mut d) = Dib::new(nw, nh) else { return false };
         fx::turn(self.img.pixels(), w as usize, op, d.pixels_mut());
         self.img = d;
+        self.id = session::new_id();
         self.rebuild_fx();
         true
     }
@@ -154,6 +159,50 @@ pub fn restore() -> Option<HWND> {
     Some(hwnd)
 }
 
+/// What to save, bottom pin first.
+pub fn states() -> Vec<State> {
+    let state = |h: HWND| unsafe {
+        let r = window_rect(h);
+        with(h, |p| State {
+            image: p.id,
+            x: r.l,
+            y: r.t,
+            scale: p.scale,
+            alpha: p.alpha,
+            topmost: p.topmost,
+            gray: p.gray,
+            invert: p.invert,
+        })
+    };
+    stacked().into_iter().rev().filter_map(state).collect()
+}
+
+/// Calls `f` with the unmodified image of the given number.
+pub fn with_image(id: u64, f: impl FnOnce(&Dib)) {
+    let has = |h: &HWND| unsafe { with(*h, |p| p.id == id) == Some(true) };
+    if let Some(h) = all().into_iter().find(has) {
+        unsafe {
+            with(h, |p| f(&p.img));
+        }
+    }
+}
+
+/// Shows a pin saved in an earlier run.
+pub fn revive(img: Dib, s: State) -> Option<HWND> {
+    let mut p = Pin::new(img);
+    p.id = s.image;
+    p.scale = if s.scale.is_finite() { s.scale.clamp(0.001, 8.0) } else { 1.0 };
+    p.alpha = s.alpha.max(40);
+    (p.topmost, p.gray, p.invert) = (s.topmost, s.gray, s.invert);
+    p.rebuild_fx();
+    let hwnd = show(p, s.x, s.y)?;
+    unsafe {
+        rescue(hwnd);
+        smooth(hwnd);
+    }
+    Some(hwnd)
+}
+
 fn remember(p: Pin) {
     CLOSED.with(|c| {
         let mut c = c.borrow_mut();
@@ -175,21 +224,29 @@ pub fn toggle_all() {
     }
 }
 
-/// Puts the topmost pins back above other always-on-top windows, keeping the
-/// order the pins have among themselves.
-pub fn raise_all() {
+/// All pins, the one in front first.
+fn stacked() -> Vec<HWND> {
     unsafe extern "system" fn add(h: HWND, out: LPARAM) -> i32 {
         (*(out as *mut Vec<HWND>)).push(h);
         1
     }
     let pins = all();
     if pins.is_empty() {
-        return;
+        return pins;
     }
-    let mut order: Vec<HWND> = Vec::new(); // topmost first
+    let mut order: Vec<HWND> = Vec::new();
     unsafe {
         EnumWindows(Some(add), &mut order as *mut _ as isize);
-        for h in order.into_iter().rev().filter(|h| pins.contains(h)) {
+    }
+    order.retain(|h| pins.contains(h));
+    order
+}
+
+/// Puts the topmost pins back above other always-on-top windows, keeping the
+/// order the pins have among themselves.
+pub fn raise_all() {
+    unsafe {
+        for h in stacked().into_iter().rev() {
             if with(h, |p| p.topmost) == Some(true) {
                 SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
@@ -370,6 +427,7 @@ unsafe fn set_alpha(hwnd: HWND, delta: i32) {
     if let Some(a) = a {
         apply_alpha(hwnd, a);
         sync_glow(hwnd);
+        session::changed();
     }
 }
 
@@ -551,6 +609,7 @@ unsafe fn command(hwnd: HWND, id: usize) {
         }
         _ => {}
     }
+    session::changed();
 }
 
 unsafe fn menu(hwnd: HWND) {
@@ -592,7 +651,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_PAINT => paint(hwnd),
         WM_ERASEBKGND => return 1,
         // Covers moving, sizing, stacking, showing and hiding.
-        WM_WINDOWPOSCHANGED => sync_glow(hwnd),
+        WM_WINDOWPOSCHANGED => {
+            sync_glow(hwnd);
+            session::changed();
+        }
         WM_LBUTTONDOWN => {
             ReleaseCapture();
             SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, GetMessagePos() as isize);
@@ -614,6 +676,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_DPICHANGED => {}
         WM_NCDESTROY => {
             PINS.with(|p| p.borrow_mut().retain(|h| *h != hwnd));
+            session::changed();
             let p = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Pin;
             if !p.is_null() {
                 let p = *Box::from_raw(p);

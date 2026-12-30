@@ -40,7 +40,7 @@ Sniparuste talks to Win32 and GDI directly and repaints only the pixels that cha
 - 📌 **Pin** – float any snip above other windows. Zoom, fade, rotate, flip, invert.
 - ✏️ **Annotate** – shapes, arrows, pen, mosaic, text and numbered markers, with undo and redo.
 - 🎨 **Pick colors** – a magnifier shows the pixel under the cursor; press <kbd>C</kbd> to copy its hex code.
-- ↩️ **Restore** – closed a pin by mistake? Bring it back from the tray menu.
+- ↩️ **Restore** – pins return after a restart, right where they were. Closed one by mistake? Bring it back from the tray menu.
 - 🌐 **Two languages** – English and Simplified Chinese. Follows Windows, or choose one in Settings.
 - 🚀 **Start with Windows** – optional, one check box in Settings.
 - 📦 **Portable** – one file, no installer, no runtime to install.
@@ -104,6 +104,14 @@ Both global hotkeys can be changed in **Settings** (**设置** in Chinese) from 
 > To hide passwords or ID numbers, use the largest mosaic size or cover them with a solid
 > shape. Text under fine mosaic can sometimes be reconstructed.
 
+## Running as administrator
+
+Windows hides input meant for elevated windows, such as Task Manager, from normal programs.
+If the super key should work over them too, turn on **Run as administrator** in Settings.
+It is off by default. Put the program in `C:\Program Files\Sniparuste` first, so that other
+programs cannot replace it. Together with **Start with Windows** it uses a scheduled task,
+which avoids a prompt at every sign-in.
+
 ## Build from source
 
 You need [Rust](https://rustup.rs) and the Visual Studio Build Tools with the C++ workload.
@@ -121,6 +129,7 @@ The result is `target\release\sniparuste.exe`.
 | :-- | :-- |
 | Log | `%LOCALAPPDATA%\Sniparuste\sniparuste.log` |
 | Screenshots | `Pictures\Sniparuste`, unless changed in Settings |
+| Pins on screen | `%LOCALAPPDATA%\Sniparuste\pins`, unencrypted; deleted when you close the pin or turn restoring off |
 
 Sniparuste makes no network connections. For the super key it watches only for the chosen modifier
 and <kbd>Esc</kbd>, and follows the mouse only while that modifier is held. Nothing is recorded.
