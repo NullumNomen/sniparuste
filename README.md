@@ -53,7 +53,7 @@ Each release includes a SHA-256 checksum for verification.
 
 ## Shortcuts
 
-Both global hotkeys can be changed in **Settings** (设置) from the tray menu.
+Both global hotkeys can be changed in **Settings** (设置) from the tray menu. Function keys, `PgUp`, `PgDn`, `Home`, `End`, `Insert`, `Pause` and `PrtSc` also work on their own, without Ctrl or Alt.
 
 | Global | |
 | :-- | :-- |

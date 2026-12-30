@@ -120,6 +120,45 @@ impl Config {
     }
 }
 
+/// Keys with names of their own, besides letters, digits and F1 to F24.
+const NAMED: [(u32, &str); 29] = [
+    (0x2C, "PrtSc"),
+    (0x20, "Space"),
+    (0x21, "PgUp"),
+    (0x22, "PgDn"),
+    (0x23, "End"),
+    (0x24, "Home"),
+    (0x25, "Left"),
+    (0x26, "Up"),
+    (0x27, "Right"),
+    (0x28, "Down"),
+    (0x2D, "Insert"),
+    (0x2E, "Delete"),
+    (0x13, "Pause"),
+    (0x91, "ScrollLock"),
+    (0x60, "Num0"),
+    (0x61, "Num1"),
+    (0x62, "Num2"),
+    (0x63, "Num3"),
+    (0x64, "Num4"),
+    (0x65, "Num5"),
+    (0x66, "Num6"),
+    (0x67, "Num7"),
+    (0x68, "Num8"),
+    (0x69, "Num9"),
+    (0x6A, "NumMultiply"),
+    (0x6B, "NumAdd"),
+    (0x6D, "NumSubtract"),
+    (0x6E, "NumDecimal"),
+    (0x6F, "NumDivide"),
+];
+
+/// Whether a key may be a global hotkey without Ctrl, Alt or Win. Keys needed
+/// for typing and basic editing may not.
+pub fn works_alone(key: u32) -> bool {
+    matches!(key, 0x70..=0x87 | 0x2C | 0x21..=0x24 | 0x2D | 0x13 | 0x91)
+}
+
 /// Parses e.g. "Ctrl+Alt+A" into RegisterHotKey modifiers and a virtual key.
 pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
     let (mut mods, mut key) = (0u32, None);
@@ -131,12 +170,12 @@ pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
             "SHIFT" => mods |= 4,
             "WIN" => mods |= 8,
             _ if key.is_some() => return None,
-            "PRINTSCREEN" | "PRTSC" => key = Some(0x2C),
-            "SPACE" => key = Some(0x20),
-            "INSERT" => key = Some(0x2D),
+            "PRINTSCREEN" => key = Some(0x2C),
             _ => {
                 let b = p.as_bytes();
-                if b.len() == 1 && b[0].is_ascii_alphanumeric() {
+                if let Some(k) = NAMED.iter().find(|k| k.1.eq_ignore_ascii_case(&p)) {
+                    key = Some(k.0);
+                } else if b.len() == 1 && b[0].is_ascii_alphanumeric() {
                     key = Some(b[0] as u32);
                 } else {
                     let n: u32 = p.strip_prefix('F')?.parse().ok()?;
@@ -156,10 +195,7 @@ pub fn hotkey_name(mods: u32, key: u32) -> Option<String> {
     let k = match key {
         0x30..=0x39 | 0x41..=0x5A => char::from_u32(key)?.to_string(),
         0x70..=0x87 => format!("F{}", key - 0x6F),
-        0x2C => "PrtSc".into(),
-        0x20 => "Space".into(),
-        0x2D => "Insert".into(),
-        _ => return None,
+        _ => NAMED.iter().find(|k| k.0 == key)?.1.into(),
     };
     let names = [(2, "Ctrl+"), (1, "Alt+"), (4, "Shift+"), (8, "Win+")];
     Some(names.iter().filter(|n| mods & n.0 != 0).map(|n| n.1).collect::<String>() + &k)
@@ -175,6 +211,11 @@ mod tests {
         assert_eq!(parse_hotkey("F1"), Some((0, 0x70)));
         assert_eq!(parse_hotkey("shift + f12"), Some((4, 0x7B)));
         assert_eq!(parse_hotkey("PrtSc"), Some((0, 0x2C)));
+        assert_eq!(parse_hotkey("PgUp"), Some((0, 0x21)));
+        assert_eq!(parse_hotkey("ctrl+pgdn"), Some((2, 0x22)));
+        assert!(works_alone(0x21) && works_alone(0x22));
+        // Letters, arrows, Delete, Space and the number pad.
+        assert!([0x41, 0x26, 0x2E, 0x20, 0x61].iter().all(|k| !works_alone(*k)));
         for bad in ["", "Ctrl", "A+B", "F25", "F0", "Ctrl+??", "截图"] {
             assert_eq!(parse_hotkey(bad), None, "{bad}");
         }

@@ -1,6 +1,6 @@
 //! The settings window. Changes apply as soon as they are saved.
 
-use crate::config::{hotkey_name, Config, Dim};
+use crate::config::{hotkey_name, works_alone, Config, Dim};
 use crate::gdi::*;
 use crate::{app, log};
 use std::cell::{Cell, RefCell};
@@ -253,8 +253,8 @@ unsafe fn release_keys() {
 
 /// Shows a pressed combination in the field, with a remark on whether it works.
 unsafe fn take_hotkey(h: HWND, mods: u32, vk: u16) {
-    // A bare letter as a global hotkey would break typing.
-    let safe = mods & !4 != 0 || (0x70..=0x87).contains(&vk) || vk == VK_SNAPSHOT;
+    // A key needed for typing must not be taken away from every other program.
+    let safe = mods & !4 != 0 || works_alone(vk as u32);
     let remark = match hotkey_name(mods, vk as u32) {
         None => "这个键不支持",
         Some(_) if !safe => "请加上 Ctrl、Alt 或 Win",
