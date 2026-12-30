@@ -27,13 +27,16 @@ Sniparuste talks to Win32 and GDI directly and repaints only the pixels that cha
 | :-- | --: |
 | One step of dragging a selection | about 0.9 ms |
 | One step of a 2,000-point pen stroke | under 1 ms |
+| Finding every box in the picture, in the background | about 10 ms |
 | Pinning a full 4K screenshot | about 25–60 ms |
 
 <sub>Figures come from the built-in <code>--selftest</code>. They exclude the time a remote desktop needs to send the picture.</sub>
 
 ## Features
 
-- 📐 **Snip** – drag an area, or click once for the whole monitor. Resize, move or nudge it by the pixel.
+- 📐 **Snip** – drag an area, then resize, move or nudge it by the pixel.
+- 🧲 **Snap** – windows, panels, buttons and anything else that looks like a box light up under the cursor. Click to take one, scroll for a larger or smaller one.
+- ⚡ **Super key** – hold <kbd>Win</kbd> and drag to pin an area at once, or click to pin a whole window. <kbd>Alt</kbd> and <kbd>Ctrl</kbd> work too, or turn it off.
 - 📌 **Pin** – float any snip above other windows. Zoom, fade, rotate, flip, invert.
 - ✏️ **Annotate** – shapes, arrows, pen, mosaic, text and numbered markers, with undo and redo.
 - 🎨 **Pick colors** – a magnifier shows the pixel under the cursor; press <kbd>C</kbd> to copy its hex code.
@@ -57,6 +60,8 @@ Both global hotkeys can be changed in **Settings** (**设置** in Chinese) from 
 | :-- | :-- |
 | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>A</kbd> | Take a screenshot |
 | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>V</kbd> | Pin the image on the clipboard |
+| Hold <kbd>Win</kbd> and drag | Pin the area (<kbd>Esc</kbd> cancels) |
+| Hold <kbd>Win</kbd> and click | Pin the window under the cursor |
 
 <details open>
 <summary><b>While snipping</b></summary>
@@ -67,7 +72,8 @@ Both global hotkeys can be changed in **Settings** (**设置** in Chinese) from 
 | <kbd>Enter</kbd> or double-click | Copy |
 | <kbd>S</kbd> | Save as PNG |
 | <kbd>1</kbd> – <kbd>6</kbd> | Shape, arrow, pen, mosaic, text, number |
-| Mouse wheel | Change the size of the active tool |
+| Click | Take the highlighted area |
+| Mouse wheel | Before selecting: highlight a larger or smaller area. With a tool: change its size |
 | <kbd>Ctrl</kbd> + <kbd>Z</kbd> / <kbd>Ctrl</kbd> + <kbd>Y</kbd> | Undo / redo |
 | Arrow keys | Move the selection by one pixel |
 | <kbd>Shift</kbd> + arrow keys | Resize the selection by one pixel |
@@ -115,7 +121,8 @@ The result is `target\release\sniparuste.exe`.
 | Log | `%LOCALAPPDATA%\Sniparuste\sniparuste.log` |
 | Screenshots | `Pictures\Sniparuste`, unless changed in Settings |
 
-Sniparuste makes no network connections.
+Sniparuste makes no network connections. For the super key it watches only for the chosen modifier
+and <kbd>Esc</kbd>, and follows the mouse only while that modifier is held. Nothing is recorded.
 
 ## License
 
