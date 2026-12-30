@@ -350,11 +350,12 @@ pub fn from_clipboard(img: Dib, at: (i32, i32)) -> Option<HWND> {
             h
         }
         None => {
-            // All of it on the monitor, if it fits.
+            // All of it on the monitor, or its top left corner if it is larger.
             let r = R::new(at.0, at.1, at.0 + img.w, at.1 + img.h);
             let near = R::new(at.0, at.1, at.0 + 1, at.1 + 1);
-            let r = r.shift_into(&from_rect(&unsafe { monitor_info(&near) }.rcMonitor));
-            create(img, r.l, r.t)?
+            let m = from_rect(&unsafe { monitor_info(&near) }.rcMonitor);
+            let r = r.shift_into(&m);
+            create(img, r.l.max(m.l), r.t.max(m.t))?
         }
     };
     unsafe {
