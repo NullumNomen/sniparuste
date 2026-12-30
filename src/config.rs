@@ -44,7 +44,10 @@ impl Super {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
+    /// Empty hotkeys are not used.
     pub snip_hotkey: String,
+    /// Snips and pins without asking what to do.
+    pub snip_pin_hotkey: String,
     pub pin_hotkey: String,
     pub super_key: Super,
     pub snap: bool,
@@ -60,10 +63,13 @@ pub struct Config {
     pub language: Language,
 }
 
+const SNIP_PIN: &str = "Ctrl+Alt+S";
+
 impl Default for Config {
     fn default() -> Self {
         Config {
             snip_hotkey: "Ctrl+Alt+A".into(),
+            snip_pin_hotkey: SNIP_PIN.into(),
             pin_hotkey: "Ctrl+Alt+V".into(),
             super_key: Super::Win,
             snap: true,
@@ -85,6 +91,16 @@ fn parse(text: &str) -> Result<Config, kv::Error> {
     if let Some(s) = kv::parse(text)?.first() {
         s.string("snip_hotkey", &mut c.snip_hotkey)?;
         s.string("pin_hotkey", &mut c.pin_hotkey)?;
+        // Files from before 0.4 do not have this one. Its default must not
+        // take a key the user has given to something else.
+        c.snip_pin_hotkey.clear();
+        s.string("snip_pin_hotkey", &mut c.snip_pin_hotkey)?;
+        if !s.has("snip_pin_hotkey") {
+            c.snip_pin_hotkey = SNIP_PIN.into();
+            if c.clash().is_some() {
+                c.snip_pin_hotkey.clear();
+            }
+        }
         s.choice("super_key", &Super::ALL, &mut c.super_key)?;
         s.plain("snap", &mut c.snap)?;
         // "auto" comes from early versions.
@@ -113,6 +129,9 @@ fn render(c: &Config) -> String {
 
 # 截图热键
 snip_hotkey = {}
+
+# 截图并直接贴图的热键，留空表示不用
+snip_pin_hotkey = {}
 
 # 把剪贴板里的图片贴到屏幕上
 pin_hotkey = {}
@@ -150,6 +169,7 @@ plugins_off = {}
 language = "{language}"
 "#,
         q(&c.snip_hotkey),
+        q(&c.snip_pin_hotkey),
         q(&c.pin_hotkey),
         c.snap,
         q(&c.save_dir),
@@ -209,6 +229,32 @@ impl Config {
         let tmp = p.with_extension("tmp");
         std::fs::write(&tmp, render(self))?;
         std::fs::rename(&tmp, &p)
+    }
+
+    /// The global hotkeys with what they do.
+    pub fn hotkeys(&self) -> [(&'static str, &str); 3] {
+        [
+            (tr("截图", "Snip"), &self.snip_hotkey),
+            (tr("截图并贴图", "Snip and pin"), &self.snip_pin_hotkey),
+            (tr("贴图", "Pin"), &self.pin_hotkey),
+        ]
+    }
+
+    /// Two hotkeys that use the same keys, as places in `hotkeys`.
+    pub fn clash(&self) -> Option<(usize, usize)> {
+        let keys = self.hotkeys().map(|k| parse_hotkey(k.1));
+        [(0, 1), (0, 2), (1, 2)].into_iter().find(|&(a, b)| keys[a].is_some() && keys[a] == keys[b])
+    }
+
+    pub fn clash_text(&self) -> Option<String> {
+        let ((a, b), k) = (self.clash()?, self.hotkeys());
+        Some(trf!(
+            "“{}”和“{}”的热键都是 {}，请改掉其中一个。",
+            "\"{}\" and \"{}\" both use {}. Please change one of them.",
+            k[a].0,
+            k[b].0,
+            k[a].1
+        ))
     }
 
     pub fn save_dir(&self) -> PathBuf {
@@ -337,6 +383,7 @@ mod tests {
     fn rendered_file_reads_back() {
         let odd = Config {
             snip_hotkey: "F1".into(),
+            snip_pin_hotkey: String::new(),
             dim: Dim::Never,
             super_key: Super::Off,
             snap: false,
@@ -354,6 +401,20 @@ mod tests {
         for c in keys.into_iter().chain(languages).chain([Config::default(), odd]) {
             assert_eq!(parse(&render(&c)).unwrap(), c);
         }
+    }
+
+    #[test]
+    fn same_keys_are_found() {
+        assert_eq!(Config::default().clash(), None);
+        let c = parse("snip_hotkey = \"PgUp\"\npin_hotkey = \"Ctrl+Alt+V\"").unwrap();
+        assert_eq!((c.snip_pin_hotkey.as_str(), c.clash()), (SNIP_PIN, None));
+        // An older file that already uses the new default.
+        let c = parse("pin_hotkey = \"alt+ctrl+s\"").unwrap();
+        assert_eq!((c.snip_pin_hotkey.as_str(), c.clash()), ("", None));
+        let c = parse("snip_pin_hotkey = \"F3\"\npin_hotkey = \"f3\"").unwrap();
+        assert_eq!(c.clash(), Some((1, 2)));
+        let c = parse("snip_pin_hotkey = \"\"\npin_hotkey = \"\"").unwrap();
+        assert_eq!(c.clash(), None);
     }
 
     #[test]

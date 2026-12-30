@@ -97,6 +97,8 @@ pub struct Overlay {
     locked: Option<R>,
     /// Started by the super key: letting go pins at once.
     quick: bool,
+    /// Pins as soon as something is selected.
+    pin: bool,
     /// Scratch bitmap for blending one round handle.
     knob: Dib,
     paints: u32,
@@ -153,6 +155,7 @@ impl Overlay {
             finding: None,
             locked: None,
             quick: false,
+            pin: false,
             knob: Dib::new(2 * (px(5.0) + 1), 2 * (px(5.0) + 1))?,
             shot,
             paints: 0,
@@ -824,7 +827,7 @@ pub fn is_open() -> bool {
 
 /// Takes a screenshot and opens the selection window on top of it. With
 /// `quick` the button went down there while the super key was held.
-pub fn start(dim: bool, snap: bool, quick: Option<(i32, i32)>) {
+pub fn start(dim: bool, snap: bool, quick: Option<(i32, i32)>, pin: bool) {
     if is_open() {
         return;
     }
@@ -846,6 +849,7 @@ pub fn start(dim: bool, snap: bool, quick: Option<(i32, i32)>) {
         o.offer(w);
     }
     o.quick = quick.is_some();
+    o.pin = pin;
     let prepared = t.elapsed();
     if !open(o, v) {
         log::write("overlay: window creation failed");
@@ -1138,8 +1142,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 quick_end(Some((p.0 + o.0, p.1 + o.1)));
                 return 0;
             }
-            with(hwnd, |o| o.mouse_up(point(lp)));
+            let pin = with(hwnd, |o| {
+                o.mouse_up(point(lp));
+                o.pin && matches!(o.mode, Mode::Selected)
+            });
             ReleaseCapture();
+            if pin == Some(true) {
+                finish(hwnd, Action::Pin);
+            }
         }
         // Right click leaves the tool, then the selection, then the overlay.
         WM_RBUTTONUP => {

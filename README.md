@@ -56,12 +56,13 @@ Each release includes a SHA-256 checksum for verification.
 
 ## Shortcuts
 
-Both global hotkeys can be changed in **Settings** (**设置** in Chinese) from the tray menu. Function keys, `PgUp`, `PgDn`, `Home`, `End`, `Insert`, `Pause` and `PrtSc` also work on their own, without Ctrl or Alt.
+All global hotkeys can be changed in **Settings** (**设置** in Chinese) from the tray menu. Function keys, `PgUp`, `PgDn`, `Home`, `End`, `Insert`, `Pause` and `PrtSc` also work on their own, without Ctrl or Alt. Settings tells you when two of them clash or another program uses one; <kbd>Backspace</kbd> clears a hotkey you don't need.
 
 | Global | |
 | :-- | :-- |
 | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>A</kbd> | Take a screenshot |
-| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>V</kbd> | Pin the image on the clipboard |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>S</kbd> | Snip and pin at once: select an area or click a window |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>V</kbd> | Pin the image on the clipboard. If it is pinned already, that pin blinks |
 | Hold <kbd>Win</kbd> and drag | Pin the area (<kbd>Esc</kbd> cancels) |
 | Hold <kbd>Win</kbd> and click | Pin the window under the cursor |
 

@@ -13,12 +13,15 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::Ime::ImmAssociateContext;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const TIMER_SMOOTH: usize = 1;
+const TIMER_FLASH: usize = 2;
+const FLASH: u32 = 0xFF6A13;
 const BORDER: u32 = 0x1F8BFF;
 /// Closed pins kept for restoring: at most this many, and this many pixels.
 const KEEP_COUNT: usize = 10;
@@ -43,6 +46,10 @@ struct Pin {
     /// Size and opacity the glow was last drawn for.
     glow_for: (i32, i32, u8),
     zooming: bool,
+    /// Clipboard content this came from, 0 for none.
+    clip: u32,
+    /// Color changes left while pointing the pin out.
+    flash: u8,
     /// Set when closing: how to bring the pin back.
     keep: Option<State>,
 }
@@ -71,6 +78,8 @@ impl Pin {
             glow: Vec::new(),
             glow_for: (0, 0, 0),
             zooming: false,
+            clip: 0,
+            flash: 0,
             keep: None,
         }
     }
@@ -297,6 +306,65 @@ pub fn create(img: Dib, x: i32, y: i32) -> Option<HWND> {
     show(Pin::new(img), x, y)
 }
 
+/// Pins a picture from the clipboard, unless it is on screen already.
+pub fn from_clipboard(img: Dib, at: (i32, i32)) -> Option<HWND> {
+    let same = |p: &Pin| {
+        (p.img.w, p.img.h) == (img.w, img.h)
+            // The highest byte has no meaning.
+            && p.img.pixels().iter().zip(img.pixels()).all(|(a, b)| (a ^ b) & 0xFF_FFFF == 0)
+    };
+    let hwnd = match find(same) {
+        Some(h) => {
+            point_out(h);
+            h
+        }
+        None => create(img, at.0, at.1)?,
+    };
+    unsafe {
+        with(hwnd, |p| p.clip = GetClipboardSequenceNumber());
+    }
+    Some(hwnd)
+}
+
+/// If the clipboard has not changed since it was pinned and the pin is still
+/// there, shows where. Also finds pins that were rotated since.
+pub fn point_out_current() -> bool {
+    let now = unsafe { GetClipboardSequenceNumber() };
+    let h = find(|p| now != 0 && p.clip == now);
+    h.map(point_out).is_some()
+}
+
+fn find(f: impl Fn(&Pin) -> bool) -> Option<HWND> {
+    all().into_iter().find(|h| unsafe { with(*h, |p| f(p)) } == Some(true))
+}
+
+/// Brings a pin to the front and lets its border blink.
+fn point_out(hwnd: HWND) {
+    unsafe {
+        let top = with(hwnd, |p| {
+            p.flash = 6;
+            p.topmost
+        });
+        rescue(hwnd);
+        let z = if top == Some(true) { HWND_TOPMOST } else { HWND_TOP };
+        SetWindowPos(hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        flash(hwnd);
+    }
+}
+
+unsafe fn flash(hwnd: HWND) {
+    let left = with(hwnd, |p| {
+        p.flash = p.flash.saturating_sub(1);
+        p.flash
+    });
+    InvalidateRect(hwnd, null(), 0);
+    if left == Some(0) {
+        KillTimer(hwnd, TIMER_FLASH);
+    } else {
+        SetTimer(hwnd, TIMER_FLASH, 130, None);
+    }
+}
+
 fn show(pin: Pin, x: i32, y: i32) -> Option<HWND> {
     let ((w, h), alpha, topmost) = (pin.size(), pin.alpha, pin.topmost);
     let pin = Box::into_raw(Box::new(pin));
@@ -361,10 +429,12 @@ unsafe fn paint(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let dc = BeginPaint(hwnd, &mut ps);
     let c = client(hwnd);
-    if app::config().pin_border {
-        let inner = c.inflate(-1);
-        for f in inner.frame(1) {
-            fill(dc, &f, BORDER);
+    let flash = with(hwnd, |p| p.flash % 2 == 1) == Some(true);
+    if flash || app::config().pin_border {
+        let (t, color) = if flash { ((4.0 * scale_at((0, 0))) as i32, FLASH) } else { (1, BORDER) };
+        let inner = c.inflate(-t);
+        for f in inner.frame(t) {
+            fill(dc, &f, color);
         }
         IntersectClipRect(dc, inner.l, inner.t, inner.r, inner.b);
     }
@@ -706,6 +776,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
         }
         WM_TIMER if wp == TIMER_SMOOTH => smooth(hwnd),
+        WM_TIMER if wp == TIMER_FLASH => flash(hwnd),
         WM_KEYDOWN => key(hwnd, wp as u16),
         WM_DISPLAYCHANGE => rescue(hwnd),
         // Pins stay pixel exact, so ignore the size Windows suggests.
@@ -776,6 +847,23 @@ pub fn exercise(img: Dib, at: (i32, i32)) -> String {
         if let Some(m) = build_menu(hwnd) {
             check("menu items", GetMenuItemCount(m) == 8 + plugin::active().len() as i32);
             DestroyMenu(m);
+        }
+        let again = |px: &[u32]| {
+            let mut d = Dib::new(w, h)?;
+            d.pixels_mut().copy_from_slice(px);
+            from_clipboard(d, at)
+        };
+        ShowWindow(hwnd, SW_HIDE);
+        check("same picture is not pinned twice", again(&first) == Some(hwnd) && all().len() == 1);
+        check("same picture is pointed out", IsWindowVisible(hwnd) != 0 && with(hwnd, |p| p.flash) == Some(5));
+        let mut other = first.clone();
+        other[(w * h - 1) as usize] ^= 1;
+        match again(&other) {
+            Some(h2) => {
+                check("different picture is pinned", h2 != hwnd);
+                DestroyWindow(h2);
+            }
+            None => check("different picture is pinned", false),
         }
         command(hwnd, CLOSE);
         check("closed", IsWindow(hwnd) == 0 && glow.iter().all(|g| IsWindow(*g) == 0));

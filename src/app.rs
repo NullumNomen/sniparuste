@@ -21,8 +21,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const WM_TRAY: u32 = WM_APP + 1;
 const HK_SNIP: i32 = 1;
 const HK_PIN: i32 = 2;
+const HK_SNIP_PIN: i32 = 4;
 const HK_PROBE: i32 = 3;
 const TIMER_SNIP: usize = 1;
+const TIMER_SNIP_PIN: usize = 3; // 2 belongs to the session
 
 static CONFIG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
 static MAIN: AtomicIsize = AtomicIsize::new(0);
@@ -40,15 +42,21 @@ pub fn set_config(c: Config) {
     }
 }
 
+/// In the order of `Config::hotkeys`.
+const HOTKEYS: [i32; 3] = [HK_SNIP, HK_SNIP_PIN, HK_PIN];
+
 /// Registers the hotkeys of `c` and returns those that did not work.
 pub fn try_hotkeys(c: &Config) -> Vec<String> {
     suspend_hotkeys();
     let mut failed = Vec::new();
-    for (id, key) in [(HK_SNIP, &c.snip_hotkey), (HK_PIN, &c.pin_hotkey)] {
+    for (id, (name, key)) in HOTKEYS.into_iter().zip(c.hotkeys()) {
+        if key.is_empty() {
+            continue;
+        }
         let ok = parse_hotkey(key)
             .is_some_and(|(m, k)| unsafe { RegisterHotKey(main_window(), id, m | MOD_NOREPEAT, k) != 0 });
         if !ok {
-            failed.push(key.clone());
+            failed.push(trf!("{}（{}）", "{} ({})", name, key));
         }
     }
     failed
@@ -67,14 +75,18 @@ pub fn hotkey_is_free(mods: u32, key: u32) -> bool {
 
 pub fn suspend_hotkeys() {
     unsafe {
-        UnregisterHotKey(main_window(), HK_SNIP);
-        UnregisterHotKey(main_window(), HK_PIN);
+        for id in HOTKEYS {
+            UnregisterHotKey(main_window(), id);
+        }
     }
 }
 
 pub fn resume_hotkeys() {
     let failed = try_hotkeys(&config());
-    if !failed.is_empty() {
+    if let Some(s) = config().clash_text() {
+        log::write(&s);
+        notify("Sniparuste", &s);
+    } else if !failed.is_empty() {
         let s = trf!(
             "热键 {} 无效或已被占用，可在托盘菜单的“设置”里更换。",
             "Invalid or already in use: {}. You can change hotkeys under Settings in the tray menu.",
@@ -209,9 +221,9 @@ unsafe fn menu_is_open() -> bool {
     GetGUIThreadInfo(GetCurrentThreadId(), &mut g) != 0 && g.flags & busy != 0
 }
 
-fn snip(quick: Option<(i32, i32)>) {
+fn snip(quick: Option<(i32, i32)>, pin: bool) {
     let c = config();
-    overlay::start(c.dim == Dim::Always, c.snap, quick);
+    overlay::start(c.dim == Dim::Always, c.snap, quick, pin);
 }
 
 fn point(lp: LPARAM) -> (i32, i32) {
@@ -222,10 +234,12 @@ fn pin_clipboard() {
     if overlay::is_open() {
         return;
     }
+    if pin::point_out_current() {
+        return;
+    }
     match export::paste_image(main_window()) {
         Some(img) => {
-            let p = cursor();
-            if pin::create(img, p.0, p.1).is_none() {
+            if pin::from_clipboard(img, cursor()).is_none() {
                 notify(tr("贴图失败", "Could not pin"), tr("无法创建贴图窗口。", "The pin window could not be created."));
             }
         }
@@ -247,6 +261,7 @@ unsafe fn menu(hwnd: HWND) {
     let c = config();
     for (id, s) in [
         (1usize, trf!("截图\t{}", "Take screenshot\t{}", c.snip_hotkey)),
+        (10, trf!("截图并贴图\t{}", "Snip and pin\t{}", c.snip_pin_hotkey)),
         (2, trf!("贴出剪贴板图片\t{}", "Pin clipboard image\t{}", c.pin_hotkey)),
         (0, String::new()),
         (3, tr("显示/隐藏全部贴图", "Show/hide all pins").into()),
@@ -292,6 +307,9 @@ unsafe fn command(hwnd: HWND, id: usize) {
         1 => {
             SetTimer(hwnd, TIMER_SNIP, 200, None);
         }
+        10 => {
+            SetTimer(hwnd, TIMER_SNIP_PIN, 200, None);
+        }
         2 => pin_clipboard(),
         3 => pin::toggle_all(),
         4 => pin::close_all(),
@@ -322,13 +340,18 @@ unsafe fn command(hwnd: HWND, id: usize) {
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_HOTKEY if wp as i32 == HK_SNIP => snip(None),
+        WM_HOTKEY if wp as i32 == HK_SNIP => snip(None, false),
+        WM_HOTKEY if wp as i32 == HK_SNIP_PIN => snip(None, true),
         WM_HOTKEY if wp as i32 == HK_PIN => pin_clipboard(),
         WM_TIMER if wp == TIMER_SNIP => {
             KillTimer(hwnd, TIMER_SNIP);
-            snip(None);
+            snip(None, false);
         }
-        superkey::WM_DOWN => snip(Some(point(lp))),
+        WM_TIMER if wp == TIMER_SNIP_PIN => {
+            KillTimer(hwnd, TIMER_SNIP_PIN);
+            snip(None, true);
+        }
+        superkey::WM_DOWN => snip(Some(point(lp)), true),
         superkey::WM_UP => overlay::quick_end(Some(point(lp))),
         superkey::WM_CANCEL => overlay::quick_end(None),
         WM_TIMER if wp == session::TIMER => session::save(),
@@ -338,7 +361,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_ENDSESSION if wp != 0 => session::finish(),
         WM_COMMAND => command(hwnd, wp & 0xFFFF),
         WM_TRAY => match lp as u32 {
-            WM_LBUTTONUP => snip(None),
+            WM_LBUTTONUP => snip(None, false),
             WM_RBUTTONUP => menu(hwnd),
             _ => {}
         },
