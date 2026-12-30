@@ -745,7 +745,7 @@ pub fn exercise(img: Dib, at: (i32, i32)) -> String {
         sync_glow(hwnd);
         check("glow off", IsWindowVisible(glow) == 0);
         if let Some(m) = build_menu(hwnd) {
-            check("menu items", GetMenuItemCount(m) == 8);
+            check("menu items", GetMenuItemCount(m) == 8 + plugin::active().len() as i32);
             DestroyMenu(m);
         }
         command(hwnd, CLOSE);
