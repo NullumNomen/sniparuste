@@ -39,7 +39,7 @@ fn handles() -> (u32, u32) {
 
 fn picture(dir: &Path, name: &str, d: &Dib) {
     let f = std::fs::File::create(dir.join(name)).expect("create png");
-    export::encode_png(std::io::BufWriter::new(f), d.pixels(), d.w as u32, d.h as u32).expect("encode png");
+    export::encode_png(&mut std::io::BufWriter::new(f), d.pixels(), d.w as u32, d.h as u32).expect("encode png");
 }
 
 /// Covers two pins with a foreign topmost window, then raises them again.
@@ -187,7 +187,7 @@ pub fn run(dir: &str) {
     let _ = writeln!(out, "handles (gdi, user) before/after 200 cycles: {before:?} / {:?}", handles());
 
     let t = Instant::now();
-    let _ = export::encode_png(std::io::sink(), shot.pixels(), W as u32, H as u32);
+    let _ = export::encode_png(&mut std::io::sink(), shot.pixels(), W as u32, H as u32);
     let _ = writeln!(out, "4K PNG encode (worker thread in the app): {:.1}ms", ms(t));
     std::fs::write(dir.join("selftest.txt"), out).expect("write report");
 }

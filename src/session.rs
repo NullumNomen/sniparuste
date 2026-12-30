@@ -9,7 +9,7 @@ use crate::{config, export, kv, log, pin};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
@@ -37,10 +37,26 @@ pub struct State {
     pub invert: bool,
 }
 
-struct Pixels {
+pub struct Pixels {
     w: i32,
     h: i32,
     px: Vec<u32>,
+}
+
+impl Pixels {
+    pub fn of(d: &Dib) -> Pixels {
+        Pixels { w: d.w, h: d.h, px: d.pixels().to_vec() }
+    }
+
+    pub fn to_dib(&self) -> Option<Dib> {
+        let mut d = Dib::new(self.w, self.h)?;
+        d.pixels_mut().copy_from_slice(&self.px);
+        Some(d)
+    }
+
+    pub fn write_png(&self, out: &mut dyn Write) -> std::io::Result<()> {
+        export::encode_png(out, &self.px, self.w as u32, self.h as u32).map_err(std::io::Error::other)
+    }
 }
 
 enum Job {
@@ -164,8 +180,7 @@ pub fn take_loaded() {
         let next = SESSION.with_borrow(|s| s.as_ref().and_then(|s| s.loading.as_ref()).map(|l| l.try_recv()));
         match next {
             Some(Ok((state, p))) => {
-                let Some(mut img) = Dib::new(p.w, p.h) else { continue };
-                img.pixels_mut().copy_from_slice(&p.px);
+                let Some(img) = p.to_dib() else { continue };
                 let id = state.image;
                 if pin::revive(img, state).is_some() {
                     SESSION.with_borrow_mut(|s| s.as_mut().map(|s| s.written.insert(id)));
@@ -200,7 +215,7 @@ pub fn save() {
         let keep: HashSet<u64> = pins.iter().map(|p| p.image).collect();
         let mut images = Vec::new();
         for id in keep.difference(&s.written) {
-            pin::with_image(*id, |d| images.push((*id, Pixels { w: d.w, h: d.h, px: d.pixels().to_vec() })));
+            pin::with_image(*id, |d| images.push((*id, Pixels::of(d))));
         }
         s.written = keep.clone();
         s.index = index.clone();
@@ -257,9 +272,7 @@ fn replace(path: &Path, f: impl FnOnce(&mut BufWriter<fs::File>) -> std::io::Res
 fn write(dir: &Path, images: &[(u64, Pixels)], index: &str, keep: &HashSet<u64>) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     for (id, p) in images {
-        replace(&image_path(dir, *id), |b| {
-            export::encode_png(b, &p.px, p.w as u32, p.h as u32).map_err(std::io::Error::other)
-        })?;
+        replace(&image_path(dir, *id), |b| p.write_png(b))?;
     }
     replace(&dir.join(INDEX), |b| b.write_all(index.as_bytes()))?;
     remove_images(dir, keep)
@@ -298,7 +311,8 @@ fn load(dir: &Path, mut f: impl FnMut(State, Pixels) -> bool) {
         Vec::new()
     });
     for s in index {
-        match read_png(&image_path(dir, s.image)) {
+        let file = fs::File::open(image_path(dir, s.image)).map_err(|e| e.to_string());
+        match file.and_then(|mut f| read_png(&mut f)) {
             Ok(p) => {
                 if !f(s, p) {
                     return;
@@ -309,9 +323,9 @@ fn load(dir: &Path, mut f: impl FnMut(State, Pixels) -> bool) {
     }
 }
 
-fn read_png(path: &Path) -> Result<Pixels, String> {
-    let file = fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut r = png::Decoder::new(file).read_info().map_err(|e| e.to_string())?;
+/// Reads a picture written by `Pixels::write_png`.
+pub fn read_png(from: &mut dyn Read) -> Result<Pixels, String> {
+    let mut r = png::Decoder::new(from).read_info().map_err(|e| e.to_string())?;
     let (w, h) = (r.info().width, r.info().height);
     if r.output_color_type() != (png::ColorType::Rgb, png::BitDepth::Eight) || w > 65_535 || h > 65_535 {
         return Err("unexpected format".into());

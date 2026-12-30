@@ -59,7 +59,9 @@ pub struct Overlay {
     hwnd: HWND,
     origin: (i32, i32),
     shot: Dib,
-    dim: Option<Dib>,
+    /// Darkens what is not selected.
+    dim: bool,
+    tile: Dib,
     monitors: Vec<R>,
     scale: f32,
     font: Font,
@@ -122,7 +124,8 @@ impl Overlay {
         Some(Overlay {
             hwnd: null_mut(),
             origin,
-            dim: if dim { Some(shot.dimmed()?) } else { None },
+            dim,
+            tile: Dib::new(256, 64)?,
             monitors: mons.iter().map(|m| m.offset(-origin.0, -origin.1)).collect(),
             scale,
             font: Font::new(px(13.0)),
@@ -343,7 +346,7 @@ impl Overlay {
                 for s in [old.sel, new.sel].into_iter().flatten() {
                     s.bands(self.px(7.0)).iter().for_each(inv);
                 }
-                if (self.dim.is_some() || self.work.is_some()) && old.sel != new.sel {
+                if (self.dim || self.work.is_some()) && old.sel != new.sel {
                     let a = old.sel.unwrap_or_default();
                     let b = new.sel.unwrap_or_default();
                     let ra = CreateRectRgn(a.l, a.t, a.r, a.b);
@@ -405,7 +408,7 @@ impl Overlay {
     }
 
     /// Border, selected area and surroundings.
-    unsafe fn paint_base(&self, dc: HDC) {
+    unsafe fn paint_base(&mut self, dc: HDC) {
         if let Some(s) = self.scene.sel {
             let t = self.px(2.0);
             // At a screen edge the border moves inside so it stays visible.
@@ -414,12 +417,16 @@ impl Overlay {
                 fill(dc, &f, ACCENT);
                 exclude(dc, &f);
             }
-            if self.dim.is_some() || self.work.is_some() {
+            if self.dim || self.work.is_some() {
                 blit(dc, &s, self.work.as_ref().unwrap_or(&self.shot), s.l, s.t);
                 exclude(dc, &s);
             }
         }
-        blit(dc, &self.shot.bounds(), self.dim.as_ref().unwrap_or(&self.shot), 0, 0);
+        if self.dim {
+            self.shot.blit_dimmed(dc, &mut self.tile);
+        } else {
+            blit(dc, &self.shot.bounds(), &self.shot, 0, 0);
+        }
     }
 
     fn item_at(&self, bar: &R, p: (i32, i32)) -> Option<Btn> {
@@ -1483,6 +1490,6 @@ mod tests {
             o.paint(canvas.dc);
         }
         let out = std::fs::File::create(std::env::var("OUT").unwrap()).unwrap();
-        export::encode_png(std::io::BufWriter::new(out), canvas.pixels(), all.w() as u32, all.h() as u32).unwrap();
+        export::encode_png(&mut std::io::BufWriter::new(out), canvas.pixels(), all.w() as u32, all.h() as u32).unwrap();
     }
 }

@@ -5,10 +5,12 @@ use crate::fx::{self, Turn};
 use crate::gdi::{self, *};
 use crate::geom::{zoom_origin, R};
 use crate::lang::tr;
-use crate::session::{self, State};
-use crate::{app, dialog, export, plugin};
+use crate::session::{self, Pixels, State};
+use crate::{app, dialog, export, log, plugin};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
+use std::thread::JoinHandle;
+use std::time::Instant;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -36,12 +38,21 @@ struct Pin {
     alpha: u8,
     topmost: bool,
     shadow: bool,
-    glow: HWND,
+    /// Top, bottom, left and right edge; empty until first shown.
+    glow: Vec<HWND>,
     /// Size and opacity the glow was last drawn for.
     glow_for: (i32, i32, u8),
     zooming: bool,
-    /// Set when closing: where to put the pin if it is restored.
-    keep_at: Option<(i32, i32)>,
+    /// Set when closing: how to bring the pin back.
+    keep: Option<State>,
+}
+
+/// A closed pin. Its picture is compressed by the thread, which also starts
+/// out as the only owner of the pixels.
+struct Closed {
+    state: State,
+    pixels: i64,
+    png: JoinHandle<Vec<u8>>,
 }
 
 impl Pin {
@@ -57,10 +68,10 @@ impl Pin {
             alpha: 255,
             topmost: true,
             shadow: app::config().pin_shadow,
-            glow: null_mut(),
+            glow: Vec::new(),
             glow_for: (0, 0, 0),
             zooming: false,
-            keep_at: None,
+            keep: None,
         }
     }
 
@@ -112,7 +123,7 @@ impl Pin {
 
 thread_local! {
     static PINS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
-    static CLOSED: RefCell<Vec<Pin>> = const { RefCell::new(Vec::new()) };
+    static CLOSED: RefCell<Vec<Closed>> = const { RefCell::new(Vec::new()) };
 }
 
 fn all() -> Vec<HWND> {
@@ -140,41 +151,38 @@ pub fn apply_config() {
 /// Closes a pin but remembers it for `restore`.
 pub fn close(hwnd: HWND) {
     unsafe {
-        let r = window_rect(hwnd);
-        with(hwnd, |p| p.keep_at = Some((r.l, r.t)));
+        let s = state(hwnd);
+        with(hwnd, |p| p.keep = s);
         DestroyWindow(hwnd);
     }
 }
 
 /// Brings back the most recently closed pin.
 pub fn restore() -> Option<HWND> {
-    let mut p = CLOSED.with(|c| c.borrow_mut().pop())?;
-    let (x, y) = p.keep_at.take().unwrap_or_default();
-    p.rebuild_fx();
-    let hwnd = show(p, x, y)?;
-    unsafe {
-        rescue(hwnd);
-        smooth(hwnd);
-    }
-    Some(hwnd)
+    let c = CLOSED.with(|c| c.borrow_mut().pop())?;
+    let t = Instant::now();
+    let img = session::read_png(&mut &c.png.join().ok()?[..]).ok()?.to_dib()?;
+    log::write(&format!("restore {}x{} unpacked in {:.1}ms", img.w, img.h, t.elapsed().as_secs_f64() * 1e3));
+    revive(img, c.state)
+}
+
+unsafe fn state(h: HWND) -> Option<State> {
+    let r = window_rect(h);
+    with(h, |p| State {
+        image: p.id,
+        x: r.l,
+        y: r.t,
+        scale: p.scale,
+        alpha: p.alpha,
+        topmost: p.topmost,
+        gray: p.gray,
+        invert: p.invert,
+    })
 }
 
 /// What to save, bottom pin first.
 pub fn states() -> Vec<State> {
-    let state = |h: HWND| unsafe {
-        let r = window_rect(h);
-        with(h, |p| State {
-            image: p.id,
-            x: r.l,
-            y: r.t,
-            scale: p.scale,
-            alpha: p.alpha,
-            topmost: p.topmost,
-            gray: p.gray,
-            invert: p.invert,
-        })
-    };
-    stacked().into_iter().rev().filter_map(state).collect()
+    stacked().into_iter().rev().filter_map(|h| unsafe { state(h) }).collect()
 }
 
 /// Calls `f` with the unmodified image of the given number.
@@ -187,7 +195,7 @@ pub fn with_image(id: u64, f: impl FnOnce(&Dib)) {
     }
 }
 
-/// Shows a pin saved in an earlier run.
+/// Shows a pin that was closed, or saved in an earlier run.
 pub fn revive(img: Dib, s: State) -> Option<HWND> {
     let mut p = Pin::new(img);
     p.id = s.image;
@@ -203,12 +211,19 @@ pub fn revive(img: Dib, s: State) -> Option<HWND> {
     Some(hwnd)
 }
 
-fn remember(p: Pin) {
+fn remember(img: Dib, state: State) {
+    let (px, pixels) = (Pixels::of(&img), img.w as i64 * img.h as i64);
+    drop(img);
+    let png = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = px.write_png(&mut out); // memory only, cannot fail
+        out.shrink_to_fit();
+        out
+    });
     CLOSED.with(|c| {
         let mut c = c.borrow_mut();
-        c.push(Pin { fx: None, scaled: None, glow: null_mut(), glow_for: (0, 0, 0), zooming: false, ..p });
-        let pixels = |p: &Pin| p.img.w as i64 * p.img.h as i64;
-        while c.len() > 1 && (c.len() > KEEP_COUNT || c.iter().map(pixels).sum::<i64>() > KEEP_PIXELS) {
+        c.push(Closed { state, pixels, png });
+        while c.len() > 1 && (c.len() > KEEP_COUNT || c.iter().map(|p| p.pixels).sum::<i64>() > KEEP_PIXELS) {
             c.remove(0);
         }
     });
@@ -434,7 +449,7 @@ unsafe fn set_alpha(hwnd: HWND, delta: i32) {
 /// Keeps the glow window right behind its pin, redrawing it only if needed.
 unsafe fn sync_glow(hwnd: HWND) {
     let Some((glow, on, alpha, drawn)) =
-        with(hwnd, |p| (p.glow, p.shadow && !p.zooming, p.alpha, p.glow_for))
+        with(hwnd, |p| (p.glow.clone(), p.shadow && !p.zooming, p.alpha, p.glow_for))
     else {
         return;
     };
@@ -443,55 +458,73 @@ unsafe fn sync_glow(hwnd: HWND) {
     let mon = from_rect(&monitor_info(&r).rcMonitor);
     let covers = r.intersect(&mon) == mon;
     if !on || covers || IsWindowVisible(hwnd) == 0 {
-        if !glow.is_null() {
-            ShowWindow(glow, SW_HIDE);
+        for g in glow {
+            ShowWindow(g, SW_HIDE);
         }
         return;
     }
-    let glow = if glow.is_null() {
-        let g = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            wide("SniparusteGlow").as_ptr(),
-            null(),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
-        if g.is_null() {
-            return;
-        }
-        with(hwnd, |p| p.glow = g);
-        g
+    let glow = if glow.is_empty() {
+        let v: Vec<HWND> = (0..4).map(|_| new_glow()).collect();
+        with(hwnd, |p| p.glow = v.clone());
+        v
     } else {
         glow
     };
     let d = (9.0 * scale_at((r.l, r.t))) as i32;
     let o = r.inflate(d);
+    let edges = glow_edges(o.w(), o.h(), d);
     if drawn != (o.w(), o.h(), alpha) {
-        let Some(img) = draw_glow(o.w(), o.h(), d) else { return };
-        let size = SIZE { cx: o.w(), cy: o.h() };
-        let (at, from) = (POINT { x: o.l, y: o.t }, POINT { x: 0, y: 0 });
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
             SourceConstantAlpha: alpha,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        UpdateLayeredWindow(glow, null_mut(), &at, &size, img.dc, &from, 0, &blend, ULW_ALPHA);
+        for (g, e) in glow.iter().zip(&edges) {
+            let Some(img) = draw_glow(o.w(), o.h(), d, e) else { return };
+            let size = SIZE { cx: e.w(), cy: e.h() };
+            let (at, from) = (POINT { x: o.l + e.l, y: o.t + e.t }, POINT { x: 0, y: 0 });
+            UpdateLayeredWindow(*g, null_mut(), &at, &size, img.dc, &from, 0, &blend, ULW_ALPHA);
+        }
         with(hwnd, |p| p.glow_for = (o.w(), o.h(), alpha));
     }
-    SetWindowPos(glow, hwnd, o.l, o.t, o.w(), o.h(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // Together, so the edges stay joined while the pin is dragged.
+    let mut batch = BeginDeferWindowPos(4);
+    for (g, e) in glow.iter().zip(&edges) {
+        if batch.is_null() {
+            return;
+        }
+        batch = DeferWindowPos(batch, *g, hwnd, o.l + e.l, o.t + e.t, e.w(), e.h(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    EndDeferWindowPos(batch);
 }
 
-/// A soft ring of width `d`, premultiplied, transparent in the middle.
-fn draw_glow(w: i32, h: i32, d: i32) -> Option<Dib> {
-    let mut img = Dib::new(w, h)?;
+unsafe fn new_glow() -> HWND {
+    CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        wide("SniparusteGlow").as_ptr(),
+        null(),
+        WS_POPUP,
+        0,
+        0,
+        1,
+        1,
+        null_mut(),
+        null_mut(),
+        GetModuleHandleW(null()),
+        null(),
+    )
+}
+
+/// The four edges of a `w` x `h` ring of width `d`. Windows keeps a picture of
+/// every glow window, so one window over the whole pin would double its memory.
+fn glow_edges(w: i32, h: i32, d: i32) -> [R; 4] {
+    [R::new(0, 0, w, d), R::new(0, h - d, w, h), R::new(0, d, d, h - d), R::new(w - d, d, w, h - d)]
+}
+
+/// The `part` of a soft ring of width `d`, premultiplied.
+fn draw_glow(w: i32, h: i32, d: i32, part: &R) -> Option<Dib> {
+    let mut img = Dib::new(part.w(), part.h())?;
     let at = |x: i32, y: i32| {
         let dx = (d - x).max(x - (w - 1 - d)).max(0) as f32;
         let dy = (d - y).max(y - (h - 1 - d)).max(0) as f32;
@@ -500,14 +533,9 @@ fn draw_glow(w: i32, h: i32, d: i32) -> Option<Dib> {
         let ch = |s: u32| ((BORDER >> s & 0xFF) * a / 255) << s;
         a << 24 | ch(16) | ch(8) | ch(0)
     };
-    for (y, row) in img.pixels_mut().chunks_exact_mut(w as usize).enumerate() {
-        let y = y as i32;
-        if y < d || y >= h - d {
-            row.iter_mut().enumerate().for_each(|(x, p)| *p = at(x as i32, y));
-        } else {
-            for x in (0..d).chain(w - d..w) {
-                row[x as usize] = at(x, y);
-            }
+    for (y, row) in img.pixels_mut().chunks_exact_mut(part.w() as usize).enumerate() {
+        for (x, p) in row.iter_mut().enumerate() {
+            *p = at(part.l + x as i32, part.t + y as i32);
         }
     }
     Some(img)
@@ -688,11 +716,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let p = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Pin;
             if !p.is_null() {
                 let p = *Box::from_raw(p);
-                if !p.glow.is_null() {
-                    DestroyWindow(p.glow);
+                for g in p.glow {
+                    DestroyWindow(g);
                 }
-                if p.keep_at.is_some() {
-                    remember(p);
+                if let Some(s) = p.keep {
+                    remember(p.img, s);
                 }
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -738,18 +766,19 @@ pub fn exercise(img: Dib, at: (i32, i32)) -> String {
         check("topmost off", ex() == 0);
         command(hwnd, TOPMOST);
         check("topmost on", ex() != 0);
-        let glow = with(hwnd, |p| p.glow).unwrap_or(null_mut());
-        check("glow shown", IsWindowVisible(glow) != 0);
-        check("glow is behind", GetWindow(hwnd, GW_HWNDNEXT) == glow);
+        let glow = with(hwnd, |p| p.glow.clone()).unwrap_or_default();
+        let visible = |n: usize| glow.iter().filter(|g| IsWindowVisible(**g) != 0).count() == n;
+        check("glow shown", visible(4));
+        check("glow is behind", glow.contains(&GetWindow(hwnd, GW_HWNDNEXT)));
         with(hwnd, |p| p.shadow = false);
         sync_glow(hwnd);
-        check("glow off", IsWindowVisible(glow) == 0);
+        check("glow off", visible(0));
         if let Some(m) = build_menu(hwnd) {
             check("menu items", GetMenuItemCount(m) == 8 + plugin::active().len() as i32);
             DestroyMenu(m);
         }
         command(hwnd, CLOSE);
-        check("closed", IsWindow(hwnd) == 0 && IsWindow(glow) == 0);
+        check("closed", IsWindow(hwnd) == 0 && glow.iter().all(|g| IsWindow(*g) == 0));
         match restore() {
             Some(h2) => {
                 let r = window_rect(h2);

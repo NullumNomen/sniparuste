@@ -118,7 +118,8 @@ unsafe fn load_bitmap(h: HBITMAP) -> Option<Dib> {
     (ok != 0).then_some(d)
 }
 
-pub fn encode_png(out: impl Write, px: &[u32], w: u32, h: u32) -> Result<(), png::EncodingError> {
+/// `dyn`, so that the program holds the encoder only once.
+pub fn encode_png(out: &mut dyn Write, px: &[u32], w: u32, h: u32) -> Result<(), png::EncodingError> {
     let mut data = vec![0u8; px.len() * 3];
     for (o, p) in data.chunks_exact_mut(3).zip(px) {
         o.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);

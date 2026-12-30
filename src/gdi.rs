@@ -96,13 +96,30 @@ impl Dib {
         Some(d)
     }
 
-    /// Copy at half brightness, used outside the selection.
-    pub fn dimmed(&self) -> Option<Dib> {
-        let mut d = Dib::new(self.w, self.h)?;
-        for (o, i) in d.pixels_mut().iter_mut().zip(self.pixels()) {
-            *o = (i & 0xFE_FEFE) >> 1;
+    /// Paints this image at half brightness, through a small `tile` so that no
+    /// second copy of the screen is needed. Tiles that are clipped cost nothing.
+    pub unsafe fn blit_dimmed(&self, dc: HDC, tile: &mut Dib) {
+        let src = self.pixels();
+        let (w, tw) = (self.w as usize, tile.w as usize);
+        for y in (0..self.h).step_by(tile.h as usize) {
+            if RectVisible(dc, &rect(&R::new(0, y, self.w, y + tile.h))) == 0 {
+                continue;
+            }
+            for x in (0..self.w).step_by(tw) {
+                let r = R::new(x, y, (x + tile.w).min(self.w), (y + tile.h).min(self.h));
+                if RectVisible(dc, &rect(&r)) == 0 {
+                    continue;
+                }
+                let n = r.w() as usize;
+                for (i, out) in tile.pixels_mut().chunks_exact_mut(tw).take(r.h() as usize).enumerate() {
+                    let at = (y as usize + i) * w + x as usize;
+                    for (o, p) in out.iter_mut().zip(&src[at..at + n]) {
+                        *o = (p & 0xFE_FEFE) >> 1;
+                    }
+                }
+                blit(dc, &r, tile, 0, 0);
+            }
         }
-        Some(d)
     }
 }
 
