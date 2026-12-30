@@ -5,8 +5,7 @@
 //! nobody names are deleted last, so every moment in between can be restored.
 
 use crate::gdi::Dib;
-use crate::{config, export, log, pin};
-use serde::Deserialize;
+use crate::{config, export, kv, log, pin};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs;
@@ -26,7 +25,7 @@ pub const WM_LOADED: u32 = WM_APP + 6;
 const INDEX: &str = "pins.toml";
 
 /// Everything about a pin except its pixels.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct State {
     pub image: u64,
     pub x: i32,
@@ -36,12 +35,6 @@ pub struct State {
     pub topmost: bool,
     pub gray: bool,
     pub invert: bool,
-}
-
-#[derive(Default, Deserialize)]
-struct Index {
-    #[serde(default)]
-    pin: Vec<State>,
 }
 
 struct Pixels {
@@ -236,6 +229,22 @@ fn render(pins: &[State]) -> String {
     out
 }
 
+fn parse(text: &str) -> Result<Vec<State>, kv::Error> {
+    let one = |s: &kv::Section| {
+        let mut p = State { image: 0, x: 0, y: 0, scale: 1.0, alpha: 255, topmost: true, gray: false, invert: false };
+        s.plain("image", &mut p.image)?;
+        s.plain("x", &mut p.x)?;
+        s.plain("y", &mut p.y)?;
+        s.plain("scale", &mut p.scale)?;
+        s.plain("alpha", &mut p.alpha)?;
+        s.plain("topmost", &mut p.topmost)?;
+        s.plain("gray", &mut p.gray)?;
+        s.plain("invert", &mut p.invert)?;
+        Ok(p)
+    };
+    kv::parse(text)?.iter().skip(1).map(one).collect()
+}
+
 /// Writes through a temporary file, so `path` is never left half done.
 fn replace(path: &Path, f: impl FnOnce(&mut BufWriter<fs::File>) -> std::io::Result<()>) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
@@ -284,11 +293,11 @@ fn clear(dir: &Path) -> std::io::Result<()> {
 /// Calls `f` for each saved pin, bottom one first, until it returns false.
 fn load(dir: &Path, mut f: impl FnMut(State, Pixels) -> bool) {
     let Ok(text) = fs::read_to_string(dir.join(INDEX)) else { return };
-    let index: Index = toml::from_str(&text).unwrap_or_else(|e| {
+    let index = parse(&text).unwrap_or_else(|e| {
         log::write(&format!("session: bad index: {e}"));
-        Index::default()
+        Vec::new()
     });
-    for s in index.pin {
+    for s in index {
         match read_png(&image_path(dir, s.image)) {
             Ok(p) => {
                 if !f(s, p) {

@@ -1,6 +1,6 @@
 [package]
 name = "sniparuste"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Lightweight screenshot and pin tool for Windows, tuned for remote sessions"
 license = "MIT"
@@ -8,7 +8,9 @@ readme = "README.md"
 
 [dependencies]
 png = "0.17"
-serde = { version = "1", features = ["derive"] }
+
+# Only to check our own small parser against.
+[dev-dependencies]
 toml = "0.8"
 
 [build-dependencies]
@@ -44,7 +46,8 @@ features = [
 ]
 
 [profile.release]
-opt-level = 3
+# As fast as 3 in the self-test timings of the interface, but smaller.
+opt-level = 2
 lto = true
 codegen-units = 1
 panic = "abort"

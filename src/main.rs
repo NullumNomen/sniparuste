@@ -10,6 +10,7 @@ mod export;
 mod fx;
 mod gdi;
 mod geom;
+mod kv;
 mod lang;
 mod log;
 mod overlay;

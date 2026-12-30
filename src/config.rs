@@ -1,19 +1,15 @@
+use crate::kv;
 use crate::lang::{tr, trf, Language};
-use serde::Deserialize;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dim {
-    /// "auto" is accepted from configs written by earlier builds.
-    #[serde(alias = "auto")]
     Always,
     Never,
 }
 
 /// Held while dragging to pin an area directly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Super {
     Off,
     Win,
@@ -46,8 +42,7 @@ impl Super {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub snip_hotkey: String,
     pub pin_hotkey: String,
@@ -81,9 +76,29 @@ impl Default for Config {
     }
 }
 
+/// Missing values keep their defaults and unknown ones are ignored.
+fn parse(text: &str) -> Result<Config, kv::Error> {
+    let mut c = Config::default();
+    if let Some(s) = kv::parse(text)?.first() {
+        s.string("snip_hotkey", &mut c.snip_hotkey)?;
+        s.string("pin_hotkey", &mut c.pin_hotkey)?;
+        s.choice("super_key", &Super::ALL, &mut c.super_key)?;
+        s.plain("snap", &mut c.snap)?;
+        // "auto" comes from early versions.
+        s.choice("dim", &[(Dim::Always, "always"), (Dim::Never, "never"), (Dim::Always, "auto")], &mut c.dim)?;
+        s.string("save_dir", &mut c.save_dir)?;
+        s.plain("pin_border", &mut c.pin_border)?;
+        s.plain("pin_shadow", &mut c.pin_shadow)?;
+        s.plain("restore_pins", &mut c.restore_pins)?;
+        s.plain("admin", &mut c.admin)?;
+        s.choice("language", &Language::ALL.map(|l| (l.0, l.1)), &mut c.language)?;
+    }
+    Ok(c)
+}
+
 /// The config file, with comments, for the given values.
 fn render(c: &Config) -> String {
-    let q = |s: &str| toml::Value::String(s.to_string()).to_string();
+    let q = kv::quoted;
     let dim = if c.dim == Dim::Always { "always" } else { "never" };
     let super_key = Super::ALL.iter().find(|k| k.0 == c.super_key).map_or("off", |k| k.1);
     let language = Language::ALL.iter().find(|l| l.0 == c.language).map_or("auto", |l| l.1);
@@ -154,7 +169,7 @@ impl Config {
     pub fn load() -> (Config, Option<String>) {
         let p = path();
         match std::fs::read_to_string(&p) {
-            Ok(s) => match toml::from_str(s.trim_start_matches('\u{feff}')) {
+            Ok(s) => match parse(&s) {
                 Ok(c) => (c, None),
                 Err(e) => (Config::default(), Some(trf!(
                     "配置文件有误，已使用默认值：\n{}",
@@ -326,17 +341,18 @@ mod tests {
         let keys = Super::ALL.map(|k| Config { super_key: k.0, ..Config::default() });
         let languages = Language::ALL.map(|l| Config { language: l.0, ..Config::default() });
         for c in keys.into_iter().chain(languages).chain([Config::default(), odd]) {
-            assert_eq!(toml::from_str::<Config>(&render(&c)).unwrap(), c);
+            assert_eq!(parse(&render(&c)).unwrap(), c);
         }
     }
 
     #[test]
     fn partial_config_is_accepted() {
-        let c: Config = toml::from_str("dim = \"never\"").unwrap();
+        let c = parse("dim = \"never\"").unwrap();
         assert_eq!(c.dim, Dim::Never);
         assert_eq!(c.snip_hotkey, "Ctrl+Alt+A");
         assert_eq!(c.language, Language::Auto);
-        let c: Config = toml::from_str("dim = \"auto\"").unwrap();
+        assert!(parse("dim = \"maybe\"").is_err() && parse("snap = 1").is_err());
+        let c = parse("dim = \"auto\"").unwrap();
         assert_eq!(c.dim, Dim::Always);
     }
 }

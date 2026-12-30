@@ -35,7 +35,7 @@ try {
         foreach ($s in $use) {
             $b = $sheet.Clone((New-Object Drawing.Rectangle ($col*256), ($row*256), $s, $s), 'Format32bppArgb')
             $m = New-Object IO.MemoryStream
-            if ($s -ge 256) { $b.Save($m, [Drawing.Imaging.ImageFormat]::Png) }
+            if ($s -ge 32) { $b.Save($m, [Drawing.Imaging.ImageFormat]::Png) }
             else {
                 # Classic 32-bit bitmap entry: header, bottom-up BGRA, empty mask.
                 $w = New-Object IO.BinaryWriter $m

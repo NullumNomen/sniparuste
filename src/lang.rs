@@ -1,11 +1,9 @@
 //! The two interface languages. Both texts stand side by side where they are used.
 
-use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
     /// Follows the Windows display language.
     Auto,
