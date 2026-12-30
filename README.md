@@ -11,7 +11,7 @@ and tuned to stay smooth on 4K displays, weak CPUs and remote desktops.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2B%20x64-1D2F4F)
 ![Rust](https://img.shields.io/badge/Rust-Win32%20%2B%20GDI-E4672B)
-![Size](https://img.shields.io/badge/exe-under%201%20MB-EDB24A)
+![Size](https://img.shields.io/badge/exe-1.3%20MB-EDB24A)
 
 <img src="assets/screenshot.png" width="860" alt="Selecting an area and annotating it">
 
