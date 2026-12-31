@@ -5,10 +5,10 @@
 //! a back buffer; only regions that really changed are invalidated.
 
 use crate::gdi::*;
-use crate::annot::{mix, Kind, Shape};
+use crate::annot::{mix, Kind, Shape, Trail};
 use crate::geom::*;
 use crate::lang::tr;
-use crate::toolbar::{self, Action, Btn, Layout, State, Style, Tool, ACCENT, INK, PANEL, TOOLS};
+use crate::toolbar::{self, Action, Brush, Btn, Layout, State, Style, Tool, ACCENT, INK, PANEL, TOOLS};
 use crate::snap::{self, Edges};
 use crate::{app, export, log, pin, plugin};
 use std::cell::Cell;
@@ -117,7 +117,7 @@ pub struct Overlay {
 thread_local! {
     static CURRENT: Cell<HWND> = const { Cell::new(null_mut()) };
     /// Color and size carry over to the next screenshot.
-    static STYLE: Cell<Style> = const { Cell::new(Style { color: toolbar::COLORS[0], size: toolbar::PRESETS[1], ellipse: false, brush: true }) };
+    static STYLE: Cell<Style> = const { Cell::new(Style { color: toolbar::COLORS[0], size: toolbar::PRESETS[1], ellipse: false, brush: Brush::Blocks }) };
     static IME_ON: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -495,6 +495,7 @@ impl Overlay {
     /// Draws `area` of the annotated picture from the screenshot and the list
     /// of shapes. If the copy misses part of the selection, a new one is made
     /// and drawn completely, so old and new pixels never have to be joined.
+    #[inline(never)]
     fn render(&mut self, area: R) -> Option<R> {
         let mut r = area;
         if !self.covered() {
@@ -541,6 +542,7 @@ impl Overlay {
         if s.kind == Kind::Text {
             s.remeasure();
         }
+        s.extend(&self.shot);
         let b = s.bounds();
         self.redraw(R::new(a.l.min(b.l), a.t.min(b.t), a.r.max(b.r), a.b.max(b.b)));
     }
@@ -555,6 +557,8 @@ impl Overlay {
             * match kind {
                 // Smaller blocks would leave text readable.
                 Kind::Mosaic | Kind::Smear => (3.5 + 1.6 * n).max(8.0),
+                // Meant for faces, so larger than the others from the start.
+                Kind::Smudge => 16.0 + 2.2 * n,
                 Kind::Text => 8.0 + 2.0 * n,
                 Kind::Number => 7.0 + n,
                 _ => n / 2.0,
@@ -567,8 +571,11 @@ impl Overlay {
             Tool::Shape => Kind::Rect,
             Tool::Arrow => Kind::Arrow,
             Tool::Pen => Kind::Pen,
-            Tool::Mosaic if self.style.brush => Kind::Smear,
-            Tool::Mosaic => Kind::Mosaic,
+            Tool::Mosaic => match self.style.brush {
+                Brush::Blocks => Kind::Smear,
+                Brush::Smudge => Kind::Smudge,
+                Brush::Area => Kind::Mosaic,
+            },
             Tool::Text => Kind::Text,
             Tool::Number => Kind::Number,
         };
@@ -581,11 +588,13 @@ impl Overlay {
             pts: vec![p],
             text: if kind == Kind::Number { n.to_string() } else { String::new() },
             extent: (0, 0),
+            trail: Trail::default(),
         };
         if kind == Kind::Text {
             s.remeasure();
             s.pts[0].1 -= s.extent.1 / 2; // the click marks the middle of the line
         }
+        s.extend(&self.shot);
         let area = s.bounds();
         self.live = Some(s);
         self.redraw(area);
@@ -789,8 +798,18 @@ impl Overlay {
                     // Only the end of the stroke changes, however long it is.
                     if l.pts.last() != Some(&q) {
                         l.pts.push(q);
-                        let area = l.tail();
-                        self.redraw(area);
+                        let (from, smudge) = (l.extend(&self.shot), l.kind == Kind::Smudge);
+                        match &mut self.work {
+                            // Always on top, so new dabs can go straight in.
+                            Some(work) if smudge => {
+                                let area = l.paint_from(from, work);
+                                self.invalidate_rect(Some(area).filter(|r| !r.is_empty()));
+                            }
+                            _ => {
+                                let area = l.tail();
+                                self.redraw(area);
+                            }
+                        }
                     }
                 } else {
                     self.edit_live(|l| {
@@ -1358,9 +1377,9 @@ pub fn exercise(o: &mut Overlay) -> String {
     o.press(color(3));
     drag(o, &[(700, 1300), (850, 1050), (1000, 1300), (1150, 1050), (1300, 1300)]);
     o.press(Btn::Tool(Tool::Mosaic));
-    o.press(Btn::Brush(false));
+    o.press(Btn::Brush(Brush::Area));
     drag(o, &[(1400, 1050), (2000, 1180)]);
-    o.press(Btn::Brush(true));
+    o.press(Btn::Brush(Brush::Blocks));
     drag(o, &[(1430, 1300), (1700, 1240), (1970, 1330)]);
     o.press(Btn::Tool(Tool::Text));
     o.press(color(5));
@@ -1569,6 +1588,7 @@ fn matches_shapes(o: &mut Overlay) -> bool {
 }
 
 /// A long scribble, as with a fast mouse: time per step early and late.
+#[inline(never)]
 pub fn scribble(o: &mut Overlay, tool: Tool) -> String {
     if o.tool != Some(tool) {
         o.press(Btn::Tool(tool));
@@ -1585,7 +1605,8 @@ pub fn scribble(o: &mut Overlay, tool: Tool) -> String {
         ms.push(t.elapsed().as_secs_f64() * 1e3);
     }
     let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
-    let line = format!("{tool:?} stroke of 2000 points: first 100 avg {:.2}ms, last 100 avg {:.2}ms", avg(&ms[..100]), avg(&ms[1900..]));
+    let brush = if tool == Tool::Mosaic { format!(" {:?}", o.style.brush) } else { String::new() };
+    let line = format!("{tool:?}{brush} stroke of 2000 points: first 100 avg {:.2}ms, last 100 avg {:.2}ms", avg(&ms[..100]), avg(&ms[1900..]));
     let px = |o: &Overlay| o.work.as_ref().map(|w| w.pixels().iter().map(|p| p & 0xFF_FFFF).collect::<Vec<_>>());
     let stepwise = px(o);
     o.redraw(o.shot.bounds());
@@ -1615,12 +1636,12 @@ mod tests {
             (seed >> 16) as i32 % n
         };
         o.update(Mode::Selected, Some(R::new(150, 100, 250, 200)));
-        let kinds = [Kind::Rect, Kind::Ellipse, Kind::Arrow, Kind::Pen, Kind::Smear, Kind::Mosaic, Kind::Number, Kind::Text];
+        let kinds = [Kind::Rect, Kind::Ellipse, Kind::Arrow, Kind::Pen, Kind::Smear, Kind::Smudge, Kind::Mosaic, Kind::Number, Kind::Text];
         let mut rebuilt = 0;
         for step in 0..300 {
             match rnd(10) {
                 0 | 1 if o.shapes.len() < 12 => {
-                    let kind = kinds[rnd(8) as usize];
+                    let kind = kinds[rnd(9) as usize];
                     let mut s = Shape {
                         kind,
                         color: toolbar::COLORS[rnd(5) as usize],
@@ -1628,6 +1649,7 @@ mod tests {
                         pts: (0..if matches!(kind, Kind::Number | Kind::Text) { 1 } else { 2 }).map(|_| (rnd(450), rnd(350))).collect(),
                         text: "7 字".into(),
                         extent: (0, 0),
+                        trail: Trail::default(),
                     };
                     if kind == Kind::Text {
                         s.remeasure();

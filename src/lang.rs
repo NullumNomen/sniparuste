@@ -75,7 +75,7 @@ mod tests {
         hints.extend([Action::Cancel, Action::Save, Action::Pin, Action::Copy].map(Btn::Act));
         hints.extend([Btn::Undo, Btn::Redo, Btn::Color(0)]);
         hints.extend([false, true].map(Btn::Ellipse));
-        hints.extend([false, true].map(Btn::Brush));
+        hints.extend(crate::toolbar::BRUSHES.map(Btn::Brush));
         hints.extend([0, 1, 2].map(Btn::Size));
         for (l, arrow) in [(Language::En, "Arrow  2"), (Language::Zh, "箭头  2")] {
             apply(l);

@@ -4,7 +4,7 @@
 use crate::gdi::*;
 use crate::geom::R;
 use crate::overlay::Overlay;
-use crate::toolbar::Tool;
+use crate::toolbar::{Brush, Btn, Tool};
 use crate::{export, pin};
 use std::fmt::Write;
 use std::path::Path;
@@ -140,6 +140,9 @@ pub fn run(dir: &str) {
             for tool in [Tool::Pen, Tool::Mosaic] {
                 let _ = writeln!(out, "  {}", crate::overlay::scribble(&mut o, tool));
             }
+            o.press(Btn::Brush(Brush::Smudge));
+            let _ = writeln!(out, "  {}", crate::overlay::scribble(&mut o, Tool::Mosaic));
+            o.press(Btn::Brush(Brush::Blocks));
             let _ = writeln!(out, "  {}", crate::overlay::reshape(&mut o));
         }
     }

@@ -34,6 +34,19 @@ pub enum Tool {
 
 pub const TOOLS: [Tool; 6] = [Tool::Shape, Tool::Arrow, Tool::Pen, Tool::Mosaic, Tool::Text, Tool::Number];
 
+/// How the mosaic tool hides things.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Brush {
+    /// Blocks along a stroke.
+    Blocks,
+    /// Colors smeared along a stroke.
+    Smudge,
+    /// Blocks in a rectangle.
+    Area,
+}
+
+pub const BRUSHES: [Brush; 3] = [Brush::Blocks, Brush::Smudge, Brush::Area];
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Btn {
     Tool(Tool),
@@ -41,8 +54,7 @@ pub enum Btn {
     Redo,
     Act(Action),
     Ellipse(bool),
-    /// Mosaic by brushing (true) or by dragging a rectangle.
-    Brush(bool),
+    Brush(Brush),
     Size(usize),
     Color(u32),
 }
@@ -65,8 +77,9 @@ impl Btn {
             Btn::Act(Action::Run(i)) => plugin::active().get(i).map_or("", |p| p.label()),
             Btn::Ellipse(false) => tr("矩形", "Rectangle"),
             Btn::Ellipse(true) => tr("椭圆", "Ellipse"),
-            Btn::Brush(true) => tr("涂抹", "Brush"),
-            Btn::Brush(false) => tr("框选", "Area"),
+            Btn::Brush(Brush::Blocks) => tr("画笔", "Brush"),
+            Btn::Brush(Brush::Smudge) => tr("涂抹", "Smudge"),
+            Btn::Brush(Brush::Area) => tr("框选", "Area"),
             Btn::Size(0) => tr("小", "Small"),
             Btn::Size(1) => tr("中", "Medium"),
             Btn::Size(_) => tr("大", "Large"),
@@ -85,7 +98,7 @@ pub struct Style {
     /// 1 to MAX_SIZE; each tool turns it into its own measure.
     pub size: i32,
     pub ellipse: bool,
-    pub brush: bool,
+    pub brush: Brush,
 }
 
 #[derive(Clone, Copy)]
@@ -135,7 +148,7 @@ pub fn layout(tool: Option<Tool>, scale: f32, plugins: usize) -> Layout {
             row(&mut x, y, cell, &[Btn::Ellipse(false), Btn::Ellipse(true)], false);
         }
         if t == Tool::Mosaic {
-            row(&mut x, y, cell, &[Btn::Brush(true), Btn::Brush(false)], false);
+            row(&mut x, y, cell, &BRUSHES.map(Btn::Brush), false);
         }
         let colored = t != Tool::Mosaic;
         row(&mut x, y, cell, &[0, 1, 2].map(Btn::Size), !colored);
@@ -247,7 +260,7 @@ fn icon(d: &mut Dib, r: &R, b: Btn, ink: u32, scale: f32) {
             }
         }
         Btn::Ellipse(false) => path(&square(4.0, 6.0, 20.0, 18.0)),
-        Btn::Brush(false) => {
+        Btn::Brush(Brush::Area) => {
             // A dashed rectangle.
             for (a, b) in [(4.0, 8.0), (10.5, 13.5), (16.0, 20.0)] {
                 path(&[(a, 5.0), (b, 5.0)]);
@@ -258,7 +271,12 @@ fn icon(d: &mut Dib, r: &R, b: Btn, ink: u32, scale: f32) {
                 path(&[(20.0, a), (20.0, b)]);
             }
         }
-        Btn::Brush(true) => {
+        Btn::Brush(Brush::Smudge) => {
+            for (a, b) in [((7.0, 7.0), (19.0, 5.5)), ((4.0, 12.7), (17.0, 11.3)), ((8.0, 18.5), (20.0, 17.0))] {
+                m.line(at(a.0, a.1), at(b.0, b.1), 1.9 * scale);
+            }
+        }
+        Btn::Brush(Brush::Blocks) => {
             let p: Vec<_> = [(5.5, 16.0), (9.0, 8.0), (14.5, 16.0), (18.5, 8.0)].map(|q| at(q.0, q.1)).into();
             m.path(&p, 2.4 * scale);
         }

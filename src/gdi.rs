@@ -1,5 +1,6 @@
 //! Thin safe-ish wrappers around the GDI objects the app uses.
 
+use std::cell::OnceCell;
 use crate::geom::R;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{POINT, RECT};
@@ -34,7 +35,11 @@ pub struct Dib {
     pub h: i32,
     /// Coordinates of the top left pixel, for a copy of part of a larger picture.
     org: (i32, i32),
+    small: OnceCell<Vec<u32>>,
 }
+
+/// Width and height of the squares averaged by `Dib::small`.
+pub const CELL: i32 = 8;
 
 impl Dib {
     pub fn new(w: i32, h: i32) -> Option<Dib> {
@@ -60,7 +65,7 @@ impl Dib {
                 return None;
             }
             let old = SelectObject(dc, bmp);
-            Some(Dib { dc, bmp, old, bits: bits as *mut u32, w, h, org: (0, 0) })
+            Some(Dib { dc, bmp, old, bits: bits as *mut u32, w, h, org: (0, 0), small: OnceCell::new() })
         }
     }
 
@@ -92,6 +97,7 @@ impl Dib {
     }
 
     pub fn pixels_mut(&mut self) -> &mut [u32] {
+        self.small.take();
         unsafe {
             GdiFlush();
             std::slice::from_raw_parts_mut(self.bits, self.w as usize * self.h as usize)
@@ -100,6 +106,30 @@ impl Dib {
 
     pub fn get(&self, x: i32, y: i32) -> Option<u32> {
         self.bounds().contains((x, y)).then(|| self.pixels()[self.index(x, y)] & 0xFF_FFFF)
+    }
+
+    /// The picture at an eighth of its size, every pixel the average of a
+    /// square. Made once, so only for pictures that no longer change.
+    pub fn small(&self) -> (&[u32], i32) {
+        let cells = self.small.get_or_init(|| {
+            let mut out = Vec::with_capacity((self.w as usize / 8 + 1) * (self.h as usize / 8 + 1));
+            for rows in self.pixels().chunks((self.w * CELL) as usize) {
+                let mut sums = vec![[0u32; 4]; (self.w as usize).div_ceil(CELL as usize)];
+                for row in rows.chunks_exact(self.w as usize) {
+                    for (s, px) in sums.iter_mut().zip(row.chunks(CELL as usize)) {
+                        for p in px {
+                            s[0] += p >> 16 & 0xFF;
+                            s[1] += p >> 8 & 0xFF;
+                            s[2] += p & 0xFF;
+                        }
+                        s[3] += px.len() as u32;
+                    }
+                }
+                out.extend(sums.iter().map(|s| (s[0] / s[3]) << 16 | (s[1] / s[3]) << 8 | s[2] / s[3]));
+            }
+            out
+        });
+        (cells, (self.w + CELL - 1) / CELL)
     }
 
     pub fn crop(&self, r: &R) -> Option<Dib> {

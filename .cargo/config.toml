@@ -1,4 +1,5 @@
 # Link the C runtime statically so the exe runs on machines without the
-# Visual C++ redistributable.
+# Visual C++ redistributable. Less inlining makes the exe about 28 KB smaller
+# without any measurable difference in the self-test timings.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "llvm-args=-inline-threshold=75"]

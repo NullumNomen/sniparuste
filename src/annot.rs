@@ -1,6 +1,6 @@
 //! Annotation shapes and the small anti-aliased rasterizer that draws them.
 
-use crate::gdi::{measure, text_block, Dib, Font};
+use crate::gdi::{measure, text_block, Dib, Font, CELL};
 use crate::geom::R;
 use windows_sys::Win32::Graphics::Gdi::{IntersectClipRect, RestoreDC, SaveDC};
 
@@ -15,6 +15,8 @@ pub enum Kind {
     Mosaic,
     /// Mosaic painted along a freehand stroke.
     Smear,
+    /// Colors dragged along a freehand stroke, like oil pastel.
+    Smudge,
     Text,
     Number,
 }
@@ -23,12 +25,126 @@ pub enum Kind {
 pub struct Shape {
     pub kind: Kind,
     pub color: u32,
-    /// Line width, font height, number radius or mosaic block, by kind.
+    /// Line width, font height, number radius, mosaic block or
+    /// smudge radius, by kind.
     pub size: f32,
     pub pts: Vec<(i32, i32)>,
     pub text: String,
     /// Measured text size, kept up to date by `remeasure`.
     pub extent: (i32, i32),
+    /// What a smudge has painted so far, kept up to date by `extend`.
+    pub trail: Trail,
+}
+
+/// The dabs of a smudge. They depend only on the untouched screenshot and the
+/// points, and later points never change earlier dabs. So a growing stroke
+/// only paints its new dabs, and replaying them gives the same pixels.
+#[derive(Clone, Debug, Default)]
+pub struct Trail {
+    dabs: Vec<((i32, i32), u32)>,
+    /// Points already followed, and the brush radius used for them.
+    done: usize,
+    radius: f32,
+    /// Distance left to the next dab.
+    left: f32,
+    /// Color on the brush.
+    paint: [f32; 3],
+}
+
+impl Trail {
+    fn dab(&mut self, p: P, shot: &Dib) {
+        let here = average(shot, p, self.radius);
+        for (c, h) in self.paint.iter_mut().zip(here) {
+            // The brush takes up only some of the color it passes.
+            *c = if self.dabs.is_empty() { h } else { *c + (h - *c) * 0.15 };
+        }
+        let c = self.paint.iter().fold(0, |c, v| c << 8 | (v + 0.5) as u32);
+        self.dabs.push(((p.0.floor() as i32, p.1.floor() as i32), c));
+    }
+
+    #[inline(never)] // used in several places; copies would only add size
+    fn follow(&mut self, pts: &[(i32, i32)], radius: f32, shot: &Dib) {
+        if self.radius != radius {
+            *self = Trail { radius, ..Trail::default() };
+        }
+        let f = |p: (i32, i32)| (p.0 as f32 + 0.5, p.1 as f32 + 0.5);
+        let step = (radius / 8.0).max(1.0);
+        for i in self.done..pts.len() {
+            let b = f(pts[i]);
+            if i == 0 {
+                // Enough paint to cover the spot even without moving.
+                (0..8).for_each(|_| self.dab(b, shot));
+                self.left = step;
+                continue;
+            }
+            let a = f(pts[i - 1]);
+            let len = (b.0 - a.0).hypot(b.1 - a.1);
+            let mut at = self.left;
+            while at <= len {
+                let t = at / len;
+                self.dab((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t), shot);
+                at += step;
+            }
+            self.left = at - len;
+        }
+        self.done = pts.len();
+    }
+
+    /// Paints the dabs from number `from` on, inside `clip`.
+    #[inline(never)]
+    fn paint(&self, from: usize, d: &mut Dib, clip: &R) {
+        let r2 = self.radius * self.radius;
+        let reach = self.radius.ceil() as i32;
+        for (p, c) in &self.dabs[from..] {
+            let q = R::from_points(*p, *p).inflate(reach).intersect(clip);
+            if q.is_empty() {
+                continue;
+            }
+            let (crb, cg) = (c & 0xFF00FF, c & 0xFF00);
+            let (at, w) = (d.index(q.l, q.t), d.w as usize);
+            for (y, row) in (q.t..q.b).zip(d.pixels_mut()[at..].chunks_mut(w)) {
+                let dy = r2 - ((y - p.1) * (y - p.1)) as f32;
+                for (x, o) in (q.l..q.r).zip(row) {
+                    // Half in the middle, so that a few dabs leave nothing of the
+                    // picture, then smoothly down to nothing at the rim.
+                    let k = ((dy - ((x - p.0) * (x - p.0)) as f32) / r2 * 1.2).clamp(0.0, 1.0);
+                    let a = (k * k * (3.0 - 2.0 * k) * 128.0 + 0.5) as i32 as u32;
+                    let rb = ((*o & 0xFF00FF) * (256 - a) + crb * a + 0x800080) >> 8 & 0xFF00FF;
+                    let g = ((*o & 0xFF00) * (256 - a) + cg * a + 0x8000) >> 8 & 0xFF00;
+                    *o = rb | g;
+                }
+            }
+        }
+    }
+}
+
+/// Average color under a round brush, from the reduced screenshot.
+fn average(shot: &Dib, p: P, radius: f32) -> [f32; 3] {
+    let (cells, w) = shot.small();
+    let h = cells.len() as i32 / w;
+    let n = CELL as f32;
+    let (cx, cy, r) = (p.0 / n - 0.5, p.1 / n - 0.5, radius / n);
+    let (mut sum, mut count) = ([0u32; 3], 0);
+    let mut add = |c: u32| {
+        sum[0] += c >> 16 & 0xFF;
+        sum[1] += c >> 8 & 0xFF;
+        sum[2] += c & 0xFF;
+        count += 1;
+    };
+    for y in ((cy - r).ceil() as i32).max(0)..=((cy + r).floor() as i32).min(h - 1) {
+        let half = (r * r - (y as f32 - cy).powi(2)).max(0.0).sqrt();
+        let (a, b) = (((cx - half).ceil() as i32).max(0), ((cx + half).floor() as i32).min(w - 1));
+        if a <= b {
+            cells[(y * w + a) as usize..=(y * w + b) as usize].iter().for_each(|c| add(*c));
+        }
+    }
+    if count == 0 {
+        // Smaller than a cell, or beyond the edge of the screen.
+        let near = |v: f32, n: i32| (v.round() as i32).clamp(0, n - 1);
+        let c = cells[(near(cy, h) * w + near(cx, w)) as usize];
+        return [c >> 16 & 0xFF, c >> 8 & 0xFF, c & 0xFF].map(|v| v as f32);
+    }
+    sum.map(|v| v as f32 / count as f32)
 }
 
 /// Coverage of one shape; overlapping parts never blend twice.
@@ -218,16 +334,35 @@ fn mosaic(d: &mut Dib, shot: &Dib, area: &R, block: i32, mask: Option<&Mask>) {
 impl Shape {
     /// Follows the mouse freely instead of spanning two points.
     pub fn is_stroke(&self) -> bool {
-        matches!(self.kind, Kind::Pen | Kind::Smear)
+        matches!(self.kind, Kind::Pen | Kind::Smear | Kind::Smudge)
     }
 
     /// How far the drawing reaches from the points of a stroke.
     fn reach(&self) -> f32 {
-        if self.kind == Kind::Smear {
-            self.size * 1.5
-        } else {
-            self.size / 2.0
+        match self.kind {
+            Kind::Smear => self.size * 1.5,
+            Kind::Smudge => self.size,
+            _ => self.size / 2.0,
         }
+    }
+
+    /// Lets a smudge follow the points added since the last call. Returns the
+    /// number of the first new dab, for `paint_from`.
+    pub fn extend(&mut self, shot: &Dib) -> usize {
+        let n = self.trail.dabs.len();
+        if self.kind == Kind::Smudge {
+            self.trail.follow(&self.pts, self.size, shot);
+        }
+        n
+    }
+
+    /// Adds only the newest dabs to a picture that shows all earlier ones.
+    pub fn paint_from(&self, from: usize, d: &mut Dib) -> R {
+        let all = d.bounds();
+        self.trail.paint(from, d, &all);
+        let dabs = self.trail.dabs[from..].iter().map(|(p, _)| R::from_points(*p, *p));
+        dabs.reduce(|a, b| R::new(a.l.min(b.l), a.t.min(b.t), a.r.max(b.r), a.b.max(b.b)))
+            .map_or(R::default(), |r| r.inflate(self.size.ceil() as i32).intersect(&all))
     }
 
     /// The only area that changes when a point is added to a stroke: the curve
@@ -278,6 +413,7 @@ impl Shape {
     pub fn moved_into(&self, at: (i32, i32), k: f32) -> Shape {
         let map = |v: i32, o: i32, part: f32| (((v - o) as f32 + part) * k).floor() as i32;
         let mut s = self.clone();
+        s.trail = Trail::default();
         s.size = (s.size * k).max(1.0);
         match s.kind {
             Kind::Mosaic => {
@@ -289,8 +425,8 @@ impl Shape {
             Kind::Text => s.pts[0] = (map(s.pts[0].0, at.0, 0.0), map(s.pts[0].1, at.1, 0.0)),
             _ => s.pts.iter_mut().for_each(|p| *p = (map(p.0, at.0, 0.5), map(p.1, at.1, 0.5))),
         }
-        if matches!(s.kind, Kind::Mosaic | Kind::Smear) {
-            s.size = s.size.max(8.0); // text stays readable under smaller blocks
+        if matches!(s.kind, Kind::Mosaic | Kind::Smear | Kind::Smudge) {
+            s.size = s.size.max(8.0); // text stays readable under anything smaller
         }
         if s.kind == Kind::Text {
             s.remeasure();
@@ -302,13 +438,14 @@ impl Shape {
     pub fn is_stray(&self) -> bool {
         let (a, b) = (self.pts[0], self.pts[self.pts.len() - 1]);
         match self.kind {
-            Kind::Pen | Kind::Smear | Kind::Number => false,
+            Kind::Pen | Kind::Smear | Kind::Smudge | Kind::Number => false,
             Kind::Text => self.text.trim().is_empty(),
             _ => (a.0 - b.0).abs().max((a.1 - b.1).abs()) < 4,
         }
     }
 
     /// Draws the part inside `clip`, which must lie within the bitmap.
+    #[inline(never)]
     pub fn draw(&self, d: &mut Dib, shot: &Dib, clip: &R) {
         let area = self.bounds().intersect(clip);
         if area.is_empty() {
@@ -320,6 +457,15 @@ impl Shape {
         match self.kind {
             Kind::Mosaic => return mosaic(d, shot, &area, self.size as i32, None),
             Kind::Text => return self.draw_text(d, clip, &self.text, self.color, None),
+            Kind::Smudge if self.trail.done == self.pts.len() && self.trail.radius == self.size => {
+                return self.trail.paint(0, d, &area);
+            }
+            Kind::Smudge => {
+                // Moved into another picture: its colors decide.
+                let mut t = Trail::default();
+                t.follow(&self.pts, self.size, shot);
+                return t.paint(0, d, &area);
+            }
             _ => {}
         }
         let mut m = Mask::new(area);
@@ -342,7 +488,7 @@ impl Shape {
                 m.polygon(&[b, (base.0 - uy * s, base.1 + ux * s), (base.0 + uy * s, base.1 - ux * s)]);
             }
             Kind::Number => m.line(a, a, self.size),
-            Kind::Mosaic | Kind::Text => {}
+            Kind::Mosaic | Kind::Smudge | Kind::Text => {}
         }
         if self.kind == Kind::Smear {
             return mosaic(d, shot, &area, self.size as i32, Some(&m));
@@ -378,7 +524,7 @@ mod tests {
 
     #[test]
     fn moving_into_a_picture() {
-        let shape = |kind, size: f32, pts: &[(i32, i32)]| Shape { kind, color: 0, size, pts: pts.to_vec(), text: String::new(), extent: (0, 0) };
+        let shape = |kind, size: f32, pts: &[(i32, i32)]| Shape { kind, color: 0, size, pts: pts.to_vec(), text: String::new(), extent: (0, 0), trail: Trail::default() };
         let pen = shape(Kind::Pen, 3.0, &[(110, 60), (119, 69)]);
         let same = pen.moved_into((100, 50), 1.0);
         assert_eq!((same.size, same.pts), (3.0, vec![(10, 10), (19, 19)]));
@@ -391,7 +537,7 @@ mod tests {
     }
 
     fn shape(kind: Kind, pts: &[(i32, i32)], size: f32) -> Shape {
-        let mut s = Shape { kind, color: 0xFF0000, size, pts: pts.to_vec(), text: "7".into(), extent: (0, 0) };
+        let mut s = Shape { kind, color: 0xFF0000, size, pts: pts.to_vec(), text: "7".into(), extent: (0, 0), trail: Trail::default() };
         s.remeasure();
         s
     }
@@ -412,6 +558,7 @@ mod tests {
             shape(Kind::Pen, &[(5, 5), (60, 80), (90, 20), (190, 150)], 7.0),
             shape(Kind::Mosaic, &[(33, 41), (97, 88)], 10.0),
             shape(Kind::Smear, &[(40, 130), (90, 70), (170, 60)], 8.0),
+            shape(Kind::Smudge, &[(20, 90), (110, 110), (180, 20)], 22.0),
             shape(Kind::Text, &[(70, 60)], 24.0),
             shape(Kind::Number, &[(120, 120)], 14.0),
         ]
@@ -483,6 +630,76 @@ mod tests {
         assert!(colors.len() <= 80);
     }
 
+    /// Point by point gives the same as all at once, also after a new size,
+    /// and nothing of the picture is left where the brush went.
+    #[test]
+    fn smudge_grows_and_hides() {
+        // Black and white stripes, as sharp as text can be.
+        let mut shot = Dib::new(400, 200).unwrap();
+        for (i, p) in shot.pixels_mut().iter_mut().enumerate() {
+            *p = if i % 400 / 5 % 2 == 0 { 0xFFFFFF } else { 0 };
+        }
+        let pts = [(60, 100), (75, 98), (76, 98), (200, 104), (340, 100)];
+        let mut live = shot.crop(&shot.bounds()).unwrap();
+        let mut s = shape(Kind::Smudge, &pts[..1], 40.0);
+        let from = s.extend(&shot);
+        s.paint_from(from, &mut live);
+        for p in &pts[1..] {
+            s.pts.push(*p);
+            let from = s.extend(&shot);
+            s.paint_from(from, &mut live);
+        }
+        let draw = |s: &Shape| {
+            let mut d = shot.crop(&shot.bounds()).unwrap();
+            s.draw(&mut d, &shot, &shot.bounds());
+            d.pixels().iter().map(|p| p & 0xFF_FFFF).collect::<Vec<_>>()
+        };
+        let grown: Vec<u32> = live.pixels().iter().map(|p| p & 0xFF_FFFF).collect();
+        assert!(grown == draw(&s) && grown == draw(&shape(Kind::Smudge, &pts, 40.0)));
+        s.size = 30.0;
+        s.extend(&shot);
+        assert!(draw(&s) == draw(&shape(Kind::Smudge, &pts, 30.0)));
+        // The core, from the first point to the last, without a gap.
+        for y in 90..110 {
+            let row = &grown[y * 400 + 55..y * 400 + 345];
+            let (lo, hi) = row.iter().fold((255, 0), |(l, h), p| (l.min(p & 0xFF), h.max(p & 0xFF)));
+            assert!(hi - lo < 12, "row {y}: {lo} to {hi}");
+        }
+        // Across the rim the picture returns little by little.
+        let mut kept: Vec<i32> = Vec::new();
+        for y in 100..150 {
+            let row = &grown[y * 400 + 150..y * 400 + 250];
+            kept.push((row.iter().map(|p| p & 0xFF).max().unwrap() - row.iter().map(|p| p & 0xFF).min().unwrap()) as i32);
+        }
+        assert!(kept[49] == 255 && kept.windows(2).all(|w| (w[1] - w[0]).abs() < 40), "{kept:?}");
+        // A single click covers, too.
+        let dot = draw(&shape(Kind::Smudge, &[(200, 100)], 40.0));
+        assert!((dot[100 * 400 + 197] & 0xFF).abs_diff(dot[100 * 400 + 202] & 0xFF) < 4);
+    }
+
+    /// Draws a smudge over a picture: SCENE=in.png OUT=out.png RADIUS=50
+    /// STROKES="x,y x,y ..." with strokes separated by a slash.
+    #[test]
+    #[ignore = "a tool, not a check"]
+    fn smudge_picture() {
+        let var = |n: &str| std::env::var(n).unwrap();
+        let mut r = png::Decoder::new(std::fs::File::open(var("SCENE")).unwrap()).read_info().unwrap();
+        let mut buf = vec![0; r.output_buffer_size()];
+        let i = r.next_frame(&mut buf).unwrap();
+        let mut shot = Dib::new(i.width as i32, i.height as i32).unwrap();
+        for (o, p) in shot.pixels_mut().iter_mut().zip(buf.chunks_exact(i.color_type.samples())) {
+            *o = (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
+        }
+        let mut d = shot.crop(&shot.bounds()).unwrap();
+        for stroke in var("STROKES").split('/') {
+            let pts: Vec<(i32, i32)> =
+                stroke.split_whitespace().map(|p| p.split_once(',').unwrap()).map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap())).collect();
+            shape(Kind::Smudge, &pts, var("RADIUS").parse().unwrap()).draw(&mut d, &shot, &shot.bounds());
+        }
+        let out = std::fs::File::create(var("OUT")).unwrap();
+        crate::export::encode_png(&mut std::io::BufWriter::new(out), d.pixels(), d.w as u32, d.h as u32).unwrap();
+    }
+
     /// The text tool starts out empty; this used to crash inside Windows.
     #[test]
     fn empty_text_draws_nothing() {
@@ -501,7 +718,7 @@ mod tests {
     fn off_screen_and_tiny_shapes_are_safe() {
         let shot = noise();
         let mut d = shot.crop(&shot.bounds()).unwrap();
-        for k in [Kind::Rect, Kind::Ellipse, Kind::Arrow, Kind::Pen, Kind::Mosaic, Kind::Smear, Kind::Text, Kind::Number] {
+        for k in [Kind::Rect, Kind::Ellipse, Kind::Arrow, Kind::Pen, Kind::Mosaic, Kind::Smear, Kind::Smudge, Kind::Text, Kind::Number] {
             for p in [[(-50, -50), (300, 300)], [(0, 0), (0, 0)], [(199, 159), (199, 159)], [(900, 900), (950, 950)]] {
                 shape(k, &p, 9.0).draw(&mut d, &shot, &shot.bounds());
             }
