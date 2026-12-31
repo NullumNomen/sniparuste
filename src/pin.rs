@@ -155,6 +155,7 @@ fn all() -> Vec<HWND> {
 }
 
 pub fn close_all() {
+    overlay::end_edit();
     for h in all() {
         close(h);
     }
@@ -263,6 +264,7 @@ fn remember(img: Dib, state: State, clip: u32) {
 }
 
 pub fn toggle_all() {
+    overlay::end_edit();
     let v = all();
     unsafe {
         let show = v.iter().all(|h| IsWindowVisible(*h) == 0);
@@ -293,6 +295,9 @@ fn stacked() -> Vec<HWND> {
 /// Puts the topmost pins back above other always-on-top windows, keeping the
 /// order the pins have among themselves.
 pub fn raise_all() {
+    if overlay::is_open() {
+        return; // they would cover it
+    }
     unsafe {
         for h in stacked().into_iter().rev() {
             if with(h, |p| p.topmost) == Some(true) {
@@ -303,6 +308,9 @@ pub fn raise_all() {
 }
 
 unsafe extern "system" fn glow_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_DPICHANGED {
+        return 0; // `sync_glow` decides the size
+    }
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
@@ -524,13 +532,16 @@ pub fn annotate(hwnd: HWND, shapes: &[Shape], at: &R) {
     }
 }
 
-/// After annotating: does what was asked for and takes the keyboard back.
-pub fn end_annotating(hwnd: HWND, action: Action) {
+/// After annotating: does what was asked for and takes the keyboard back,
+/// unless the user has moved on to another window.
+pub fn end_annotating(hwnd: HWND, action: Action, focus: bool) {
     if !all().contains(&hwnd) {
         return;
     }
     unsafe {
-        SetForegroundWindow(hwnd);
+        if focus {
+            SetForegroundWindow(hwnd);
+        }
         match action {
             Action::Copy => command(hwnd, COPY),
             Action::Save => command(hwnd, SAVE),
@@ -887,9 +898,25 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_KEYDOWN => key(hwnd, wp as u16),
         WM_DISPLAYCHANGE => rescue(hwnd),
-        // Pins stay pixel exact, so ignore the size Windows suggests.
+        // Pins stay pixel exact. Dragging one to a monitor with another scale
+        // would resize the window, but not the picture in it.
+        WM_GETDPISCALEDSIZE => {
+            if let Some((w, h)) = with(hwnd, |p| p.size()) {
+                *(lp as *mut SIZE) = SIZE { cx: w, cy: h };
+                return 1;
+            }
+        }
         WM_DPICHANGED => {}
+        WM_WINDOWPOSCHANGING => {
+            let p = lp as *mut WINDOWPOS;
+            if (*p).flags & SWP_NOSIZE == 0 {
+                if let Some(size) = with(hwnd, |p| p.size()) {
+                    ((*p).cx, (*p).cy) = size;
+                }
+            }
+        }
         WM_NCDESTROY => {
+            overlay::pin_closed(hwnd);
             PINS.with(|p| p.borrow_mut().retain(|h| *h != hwnd));
             session::changed();
             let p = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Pin;
@@ -940,6 +967,10 @@ pub fn exercise(img: Dib, at: (i32, i32)) -> String {
         let half = (((w as f64) / 2.0).round() as i32, ((h as f64) / 2.0).round() as i32);
         check("zoom 50%", size() == half);
         check("source stays full size", with(hwnd, |p| (p.source().w, p.source().h)) == Some((w, h)));
+        let mut other = SIZE { cx: 7, cy: 7 };
+        let asked = SendMessageW(hwnd, WM_GETDPISCALEDSIZE, 192, &mut other as *mut _ as isize);
+        SetWindowPos(hwnd, null_mut(), at.0, at.1, w / 3, h / 3, SWP_NOZORDER | SWP_NOACTIVATE);
+        check("another monitor keeps the size", asked == 1 && (other.cx, other.cy) == half && size() == half);
         command(hwnd, TOPMOST);
         let ex = || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST;
         check("topmost off", ex() == 0);

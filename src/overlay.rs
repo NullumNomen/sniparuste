@@ -20,6 +20,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::Input::Ime::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -104,6 +105,8 @@ pub struct Overlay {
     pin: bool,
     /// The pin being annotated and where it is in `shot`.
     edit: Option<(HWND, R)>,
+    /// While annotating a pin, the only parts of the window that exist.
+    shown: Vec<R>,
     /// Scratch bitmap for blending one round handle.
     knob: Dib,
     paints: u32,
@@ -162,6 +165,7 @@ impl Overlay {
             quick: false,
             pin: false,
             edit: None,
+            shown: Vec::new(),
             knob: Dib::new(2 * (px(5.0) + 1), 2 * (px(5.0) + 1))?,
             shot,
             paints: 0,
@@ -349,7 +353,31 @@ impl Overlay {
                 self.render(R::default());
             }
         }
+        self.cut_out();
         self.invalidate(&old, &new);
+    }
+
+    /// Around a pin being annotated the real desktop stays visible and usable,
+    /// so the window is reduced to the pin, the toolbar and its hint.
+    fn cut_out(&mut self) {
+        if self.edit.is_none() || self.hwnd.is_null() {
+            return;
+        }
+        let sel = self.scene.sel.map(|s| s.inflate(self.px(2.0)));
+        let parts: Vec<R> = [sel, self.scene.bar, self.scene.tip].into_iter().flatten().collect();
+        if parts == self.shown {
+            return;
+        }
+        unsafe {
+            let all = CreateRectRgn(0, 0, 0, 0);
+            for r in &parts {
+                let one = CreateRectRgn(r.l, r.t, r.r, r.b);
+                CombineRgn(all, all, one, RGN_OR);
+                DeleteObject(one);
+            }
+            SetWindowRgn(self.hwnd, all, 0); // now owned by the window
+        }
+        self.shown = parts;
     }
 
     fn invalidate(&self, old: &Scene, new: &Scene) {
@@ -749,8 +777,7 @@ impl Overlay {
                 return None;
             }
             if self.edit.is_some() {
-                // Clicking elsewhere ends it, like clicking into another window.
-                return (part == 0).then_some(Action::Pin);
+                return None;
             }
             // Starting a new selection would throw the annotations away.
             if part == 0 && (self.tool.is_some() || !self.shapes.is_empty()) {
@@ -898,9 +925,31 @@ pub fn is_open() -> bool {
     !CURRENT.get().is_null()
 }
 
+/// Ends annotating a pin and keeps what was drawn. The desktop stays usable
+/// meanwhile, so anything that deals with pins or snips calls this first.
+pub fn end_edit() {
+    let hwnd = CURRENT.get();
+    unsafe {
+        if with(hwnd, |o| o.edit.is_some()) == Some(true) {
+            finish(hwnd, Action::Pin);
+        }
+    }
+}
+
+/// The pin is gone, so there is nothing left to annotate.
+pub fn pin_closed(pin: HWND) {
+    let hwnd = CURRENT.get();
+    unsafe {
+        if with(hwnd, |o| o.edit.is_some_and(|e| e.0 == pin)) == Some(true) {
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
 /// Takes a screenshot and opens the selection window on top of it. With
 /// `quick` the button went down there while the super key was held.
 pub fn start(dim: bool, snap: bool, quick: Option<(i32, i32)>, pin: bool) {
+    end_edit();
     if is_open() {
         return;
     }
@@ -945,6 +994,7 @@ pub fn start(dim: bool, snap: bool, quick: Option<(i32, i32)>, pin: bool) {
 
 /// Opens the toolbar on a pin.
 pub fn annotate(pin: HWND) {
+    end_edit();
     if is_open() {
         return;
     }
@@ -1031,7 +1081,8 @@ fn open(o: Overlay, v: R) -> bool {
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, o as isize);
         CURRENT.set(hwnd);
-        OPEN.store(true, Ordering::Relaxed);
+        // The super key still works while a pin is being annotated.
+        OPEN.store((*o).edit.is_none(), Ordering::Relaxed);
         // Without this an active Chinese IME would swallow the letter shortcuts.
         ImmAssociateContext(hwnd, null_mut());
         IME_ON.set(false);
@@ -1057,8 +1108,9 @@ unsafe fn finish(hwnd: HWND, action: Action) {
         if action != Action::Cancel {
             pin::annotate(pin, &shapes, &at);
         }
+        let focus = GetForegroundWindow() == hwnd;
         DestroyWindow(hwnd);
-        return pin::end_annotating(pin, action);
+        return pin::end_annotating(pin, action, focus);
     }
     let mut to_copy = None;
     if action != Action::Cancel {
@@ -1226,6 +1278,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 1;
         }
         WM_MOUSEMOVE => {
+            if with(hwnd, |o| o.edit.is_some()) == Some(true) {
+                let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                TrackMouseEvent(&mut t);
+            }
             let area = with(hwnd, |o| {
                 o.mouse_move(point(lp));
                 matches!(o.mode, Mode::Dragging(_) | Mode::Moving(..) | Mode::Resizing(..))
@@ -1238,6 +1294,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 DwmFlush();
             }
         }
+        // Off to another window: takes the hint and the highlight away.
+        WM_MOUSELEAVE => {
+            let p = cursor();
+            with(hwnd, |o| o.mouse_move((p.0 - o.origin.0, p.1 - o.origin.1)));
+        }
+        // It covers the whole desktop, whatever the scale of each monitor.
+        WM_DPICHANGED => {}
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let p = point(lp);
             let copy = msg == WM_LBUTTONDBLCLK

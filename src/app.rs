@@ -233,6 +233,7 @@ fn point(lp: LPARAM) -> (i32, i32) {
 /// Pins what is on the clipboard. Once that is done, the same key goes back
 /// through the pins closed before.
 fn pin_clipboard() {
+    overlay::end_edit();
     if overlay::is_open() {
         return;
     }
@@ -362,7 +363,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         session::WM_LOADED => session::take_loaded(),
         plugin::WM_DONE => plugin::deliver(),
         // Windows is shutting down and may end the process right after this.
-        WM_ENDSESSION if wp != 0 => session::finish(),
+        WM_ENDSESSION if wp != 0 => {
+            overlay::end_edit();
+            session::finish();
+        }
         WM_COMMAND => command(hwnd, wp & 0xFFFF),
         WM_TRAY => match lp as u32 {
             WM_LBUTTONUP => snip(None, false),
@@ -380,6 +384,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             Shell_NotifyIconW(NIM_MODIFY, &d);
         }
         WM_DESTROY => {
+            overlay::end_edit();
             session::finish();
             Shell_NotifyIconW(NIM_DELETE, &tray_data());
             PostQuitMessage(0);

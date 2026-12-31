@@ -108,7 +108,7 @@ All global hotkeys can be changed in **Settings** (**设置** in Chinese) from t
 | <kbd>1</kbd> | Original size |
 | <kbd>Ctrl</kbd> + <kbd>C</kbd> / <kbd>Ctrl</kbd> + <kbd>S</kbd> | Copy / save |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> | Save as… |
-| <kbd>Space</kbd> | Annotate: opens the toolbar, press again when done (<kbd>Esc</kbd> discards) |
+| <kbd>Space</kbd> | Annotate: opens the toolbar, press again when done (<kbd>Esc</kbd> discards). Other windows stay usable meanwhile |
 | Double-click or <kbd>Esc</kbd> | Close (can be restored) |
 | <kbd>Shift</kbd> + <kbd>Esc</kbd> | Close for good |
 | Right-click | Menu |
