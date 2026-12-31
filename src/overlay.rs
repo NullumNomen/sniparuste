@@ -1063,6 +1063,11 @@ fn open(o: Overlay, v: R) -> bool {
         }
         let o = Box::into_raw(Box::new(o));
         (*o).hwnd = hwnd;
+        if (*o).edit.is_some() {
+            // Cut out or not, a window of this size counts as a full-screen
+            // app, and the taskbar would step back behind the other windows.
+            SetPropW(hwnd, wide("NonRudeHWND").as_ptr(), 1 as HANDLE);
+        }
         let quick = (*o).quick;
         if quick {
             let p = (*o).cursor;
@@ -1387,6 +1392,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             with(hwnd, |o| o.take_edges());
         }
         WM_NCDESTROY => {
+            RemovePropW(hwnd, wide("NonRudeHWND").as_ptr());
             CURRENT.set(null_mut());
             OPEN.store(false, Ordering::Relaxed);
             let p = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Overlay;
