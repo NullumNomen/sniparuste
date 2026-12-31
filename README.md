@@ -32,6 +32,18 @@ Sniparuste talks to Win32 and GDI directly and repaints only the pixels that cha
 
 <sub>Figures come from the built-in <code>--selftest</code>. They exclude the time a remote desktop needs to send the picture.</sub>
 
+Memory, counted honestly. *Private* is what Sniparuste itself allocates. *Working set* is what
+Task Manager's Details tab can show, and includes memory that Windows maps into the process.
+
+| Measured on a 2732 × 2048 screen, where one full frame is 21 MB | Private | Working set |
+| :-- | --: | --: |
+| Idle after start | 2 MB | 9 MB |
+| Taking a screenshot | 26 MB | 65 MB |
+| Drawing on an 800 × 600 selection | 29 MB | 68 MB |
+| After a screenshot, nothing pinned | 4 MB | 43 MB |
+
+<sub>While snipping, private memory is one frame plus small change. Most of the rest is Windows: about 21 MB for reading the screen, which it keeps afterwards, and about 17 MB of shared font cache. Annotating a larger selection needs up to one more frame.</sub>
+
 ## Features
 
 - 📐 **Snip** – drag an area, then resize, move or nudge it by the pixel.

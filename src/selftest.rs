@@ -140,6 +140,7 @@ pub fn run(dir: &str) {
             for tool in [Tool::Pen, Tool::Mosaic] {
                 let _ = writeln!(out, "  {}", crate::overlay::scribble(&mut o, tool));
             }
+            let _ = writeln!(out, "  {}", crate::overlay::reshape(&mut o));
         }
     }
 

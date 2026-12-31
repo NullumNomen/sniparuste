@@ -24,6 +24,8 @@ use windows_sys::Win32::UI::Input::Ime::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+/// Spare room around the selection in the annotated copy, in pixels.
+const MARGIN: i32 = 64;
 const COLS: i32 = 17;
 const ROWS: i32 = 11;
 /// The search for boxes in the picture is done.
@@ -75,7 +77,8 @@ pub struct Overlay {
     tip: Dib,
     tool: Option<Tool>,
     style: Style,
-    /// Screenshot with the annotations drawn in; made when first needed.
+    /// The selected part of the screenshot, and a little more, with the
+    /// annotations drawn in; made when first needed.
     work: Option<Dib>,
     shapes: Vec<Shape>,
     undone: Vec<Shape>,
@@ -340,6 +343,12 @@ impl Overlay {
             }
         }
         self.scene = new;
+        if self.work.is_some() && !self.covered() {
+            self.work = None;
+            if !self.shapes.is_empty() || self.live.is_some() {
+                self.render(R::default());
+            }
+        }
         self.invalidate(&old, &new);
     }
 
@@ -472,10 +481,33 @@ impl Overlay {
         }
     }
 
-    /// Rebuilds `area` of the annotated picture from the screenshot.
+    /// Whether the annotated copy holds everything that is selected.
+    fn covered(&self) -> bool {
+        matches!((&self.work, self.scene.sel), (Some(w), Some(s)) if w.bounds().intersect(&s) == s)
+    }
+
+    /// Rebuilds `area` of the annotated picture and shows it.
     fn redraw(&mut self, area: R) {
-        let r = area.intersect(&self.shot.bounds());
-        let Some(work) = self.work.as_mut().filter(|_| !r.is_empty()) else { return };
+        let r = self.render(area);
+        self.invalidate_rect(r);
+    }
+
+    /// Draws `area` of the annotated picture from the screenshot and the list
+    /// of shapes. If the copy misses part of the selection, a new one is made
+    /// and drawn completely, so old and new pixels never have to be joined.
+    fn render(&mut self, area: R) -> Option<R> {
+        let mut r = area;
+        if !self.covered() {
+            let s = self.scene.sel?;
+            self.work = None; // freed first: never two at a time
+            r = s.inflate(MARGIN).align(MARGIN).intersect(&self.shot.bounds());
+            self.work = Dib::part(&r);
+        }
+        let work = self.work.as_mut()?;
+        r = r.intersect(&work.bounds());
+        if r.is_empty() {
+            return None;
+        }
         unsafe {
             blit(work.dc, &r, &self.shot, r.l, r.t);
         }
@@ -487,7 +519,18 @@ impl Overlay {
                 fill(work.dc, &t.caret(), t.color);
             }
         }
-        self.invalidate_rect(Some(r));
+        Some(r)
+    }
+
+    /// The selected picture with its annotations.
+    fn picture(&mut self, r: &R) -> Option<Dib> {
+        if self.shapes.is_empty() {
+            return self.shot.crop(r);
+        }
+        if !self.covered() {
+            self.render(*r); // there was no memory for it before
+        }
+        self.work.as_ref().filter(|_| self.covered())?.crop(r)
     }
 
     /// Changes the shape in progress and redraws what that affects.
@@ -519,13 +562,6 @@ impl Overlay {
     }
 
     fn begin(&mut self, tool: Tool, p: (i32, i32)) {
-        if self.work.is_none() {
-            self.work = self.shot.crop(&self.shot.bounds());
-        }
-        if self.work.is_none() {
-            log::write("annotation: out of memory");
-            return;
-        }
         let kind = match tool {
             Tool::Shape if self.style.ellipse => Kind::Ellipse,
             Tool::Shape => Kind::Rect,
@@ -553,6 +589,11 @@ impl Overlay {
         let area = s.bounds();
         self.live = Some(s);
         self.redraw(area);
+        if self.work.is_none() {
+            self.live = None;
+            log::write("annotation: out of memory");
+            return;
+        }
         match kind {
             Kind::Number => self.commit(),
             Kind::Text => self.refresh_bar(),
@@ -1003,7 +1044,7 @@ unsafe fn finish(hwnd: HWND, action: Action) {
     let mut to_copy = None;
     if action != Action::Cancel {
         let Some(Some((r, o))) = with(hwnd, |o| o.scene.sel.map(|s| (s, o.origin))) else { return };
-        let Some(Some(img)) = with(hwnd, |o| o.work.as_ref().unwrap_or(&o.shot).crop(&r)) else {
+        let Some(Some(img)) = with(hwnd, |o| o.picture(&r)) else {
             app::notify(tr("操作失败", "Something went wrong"), tr("内存不足。", "Out of memory."));
             return;
         };
@@ -1347,8 +1388,8 @@ pub fn exercise(o: &mut Overlay) -> String {
     for _ in 0..10 {
         o.press(Btn::Undo);
     }
-    let shot: Vec<u32> = o.shot.pixels().iter().map(|p| p & 0xFF_FFFF).collect();
-    if !o.shapes.is_empty() || all(o) != Some(shot) {
+    let clean = o.work.as_ref().and_then(|w| o.shot.crop(&w.bounds()));
+    if !o.shapes.is_empty() || all(o) != clean.map(|d| d.pixels().iter().map(|p| p & 0xFF_FFFF).collect()) {
         bad.push("undo restores the screenshot");
     }
     for _ in 0..10 {
@@ -1493,6 +1534,40 @@ pub fn edges_of(shot: &Dib) -> String {
     format!("real screen: {} edges in {find:.1}ms, boxes at {found} of 1000 points, slowest {max:.2}ms", e.len())
 }
 
+/// Moves and resizes the selection after drawing: time per step.
+pub fn reshape(o: &mut Overlay) -> String {
+    let Some(first) = o.scene.sel else { return "reshape: FAILED".into() };
+    if let Some(t) = o.tool {
+        o.press(Btn::Tool(t)); // put it away, so that dragging moves the selection
+    }
+    let mut line = String::from("annotated selection");
+    for (name, from, to) in [("shrink", (first.r, first.b), (1500, 1000)), ("grow", (1500, 1000), (3700, 2100)), ("move", (2000, 1500), (1450, 1050))] {
+        o.mouse_down(from);
+        let (mut sum, mut max, mut made) = (0f64, 0f64, 0);
+        for i in 1..=100 {
+            let was = o.work.as_ref().map(|w| w.bounds());
+            let t = Instant::now();
+            o.mouse_move((from.0 + (to.0 - from.0) * i / 100, from.1 + (to.1 - from.1) * i / 100));
+            let e = t.elapsed().as_secs_f64() * 1e3;
+            sum += e;
+            max = max.max(e);
+            made += (was != o.work.as_ref().map(|w| w.bounds())) as u32;
+        }
+        o.mouse_up(to);
+        line += &format!(", {name}: avg {:.2}ms max {max:.1}ms {made} copies", sum / 100.0);
+    }
+    format!("{line}, matches={}, {:?}", matches_shapes(o), o.scene.sel)
+}
+
+/// Compares what is selected with the shapes drawn on a whole screenshot.
+fn matches_shapes(o: &mut Overlay) -> bool {
+    let (Some(s), Some(mut full)) = (o.scene.sel, o.shot.crop(&o.shot.bounds())) else { return false };
+    let all = full.bounds();
+    o.shapes.iter().for_each(|s| s.draw(&mut full, &o.shot, &all));
+    let (Some(a), Some(b)) = (full.crop(&s), o.picture(&s)) else { return false };
+    a.pixels().iter().zip(b.pixels()).all(|(a, b)| (a ^ b) & 0xFF_FFFF == 0)
+}
+
 /// A long scribble, as with a fast mouse: time per step early and late.
 pub fn scribble(o: &mut Overlay, tool: Tool) -> String {
     if o.tool != Some(tool) {
@@ -1523,6 +1598,76 @@ pub fn scribble(o: &mut Overlay, tool: Tool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Any mix of drawing, undoing and changing the selection shows the same
+    /// as drawing all shapes on a whole screenshot.
+    #[test]
+    fn selection_changes_keep_the_drawing() {
+        let mut shot = Dib::new(450, 350).unwrap();
+        for (i, p) in shot.pixels_mut().iter_mut().enumerate() {
+            *p = (i as u32).wrapping_mul(2654435761) >> 8;
+        }
+        let all = shot.bounds();
+        let mut o = Overlay::new(shot, (0, 0), true, &[all], (10, 10), 1.0).unwrap();
+        let mut seed = 7u32;
+        let mut rnd = |n: i32| {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            (seed >> 16) as i32 % n
+        };
+        o.update(Mode::Selected, Some(R::new(150, 100, 250, 200)));
+        let kinds = [Kind::Rect, Kind::Ellipse, Kind::Arrow, Kind::Pen, Kind::Smear, Kind::Mosaic, Kind::Number, Kind::Text];
+        let mut rebuilt = 0;
+        for step in 0..300 {
+            match rnd(10) {
+                0 | 1 if o.shapes.len() < 12 => {
+                    let kind = kinds[rnd(8) as usize];
+                    let mut s = Shape {
+                        kind,
+                        color: toolbar::COLORS[rnd(5) as usize],
+                        size: 8.0 + rnd(20) as f32,
+                        pts: (0..if matches!(kind, Kind::Number | Kind::Text) { 1 } else { 2 }).map(|_| (rnd(450), rnd(350))).collect(),
+                        text: "7 字".into(),
+                        extent: (0, 0),
+                    };
+                    if kind == Kind::Text {
+                        s.remeasure();
+                    }
+                    let area = s.bounds();
+                    o.live = Some(s);
+                    o.redraw(area);
+                    o.commit();
+                }
+                2 => o.undo(),
+                3 => o.redo(),
+                n => {
+                    let s = o.scene.sel.unwrap();
+                    let d = if n < 8 { 20 } else { 200 };
+                    let r = if n % 2 == 0 {
+                        s.offset(rnd(2 * d) - d, rnd(2 * d) - d).shift_into(&all)
+                    } else {
+                        R::from_points((s.l, s.t), (s.r + rnd(2 * d) - d, s.b + rnd(2 * d) - d)).intersect(&all)
+                    };
+                    let was = o.work.as_ref().map(|w| w.bounds());
+                    o.update(Mode::Selected, Some(r));
+                    rebuilt += (was.is_some() && was != o.work.as_ref().map(|w| w.bounds())) as i32;
+                }
+            }
+            let s = o.scene.sel.unwrap();
+            assert!(o.shapes.is_empty() || o.covered(), "step {step}");
+            assert!(matches_shapes(&mut o), "step {step}: {s:?} {} shapes", o.shapes.len());
+        }
+        assert!(rebuilt > 20, "{rebuilt}");
+        // Undo everything, select elsewhere, redo.
+        let n = o.shapes.len();
+        (0..n).for_each(|_| o.undo());
+        for s in [R::new(0, 0, 90, 70), R::new(200, 150, 440, 340)] {
+            o.update(Mode::Selected, Some(s));
+            assert!(matches_shapes(&mut o));
+        }
+        o.work = None;
+        (0..n).for_each(|_| o.redo());
+        assert!(n > 3 && o.shapes.len() == n && o.covered() && matches_shapes(&mut o));
+    }
 
     /// Draws the README picture from a background image:
     /// SCENE=in.png OUT=out.png cargo test readme_picture -- --ignored

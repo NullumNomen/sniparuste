@@ -39,6 +39,11 @@ impl R {
     pub fn intersect(&self, o: &R) -> R {
         R::new(self.l.max(o.l), self.t.max(o.t), self.r.min(o.r), self.b.min(o.b))
     }
+    /// Grown to whole multiples of `n`.
+    pub fn align(&self, n: i32) -> R {
+        let up = |v: i32| -(-v).div_euclid(n) * n;
+        R::new(self.l.div_euclid(n) * n, self.t.div_euclid(n) * n, up(self.r), up(self.b))
+    }
     /// Rectangle covering both pixels, inclusive.
     pub fn from_points(a: (i32, i32), b: (i32, i32)) -> R {
         R::new(a.0.min(b.0), a.1.min(b.1), a.0.max(b.0) + 1, a.1.max(b.1) + 1)

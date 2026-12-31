@@ -32,6 +32,8 @@ pub struct Dib {
     bits: *mut u32,
     pub w: i32,
     pub h: i32,
+    /// Coordinates of the top left pixel, for a copy of part of a larger picture.
+    org: (i32, i32),
 }
 
 impl Dib {
@@ -58,12 +60,28 @@ impl Dib {
                 return None;
             }
             let old = SelectObject(dc, bmp);
-            Some(Dib { dc, bmp, old, bits: bits as *mut u32, w, h })
+            Some(Dib { dc, bmp, old, bits: bits as *mut u32, w, h, org: (0, 0) })
         }
     }
 
+    /// A bitmap for the part `r` of a larger picture. Drawing, copying and
+    /// `index` all keep using the coordinates of that picture.
+    pub fn part(r: &R) -> Option<Dib> {
+        let mut d = Dib::new(r.w(), r.h())?;
+        d.org = (r.l, r.t);
+        unsafe {
+            SetWindowOrgEx(d.dc, r.l, r.t, null_mut());
+        }
+        Some(d)
+    }
+
+    /// Where a pixel is in `pixels()`. It must lie within `bounds()`.
+    pub fn index(&self, x: i32, y: i32) -> usize {
+        (y - self.org.1) as usize * self.w as usize + (x - self.org.0) as usize
+    }
+
     pub fn bounds(&self) -> R {
-        R::new(0, 0, self.w, self.h)
+        R::new(0, 0, self.w, self.h).offset(self.org.0, self.org.1)
     }
 
     pub fn pixels(&self) -> &[u32] {
@@ -81,10 +99,7 @@ impl Dib {
     }
 
     pub fn get(&self, x: i32, y: i32) -> Option<u32> {
-        if x < 0 || y < 0 || x >= self.w || y >= self.h {
-            return None;
-        }
-        Some(self.pixels()[y as usize * self.w as usize + x as usize] & 0xFF_FFFF)
+        self.bounds().contains((x, y)).then(|| self.pixels()[self.index(x, y)] & 0xFF_FFFF)
     }
 
     pub fn crop(&self, r: &R) -> Option<Dib> {

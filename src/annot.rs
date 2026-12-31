@@ -121,13 +121,14 @@ impl Mask {
     }
 
     pub fn blend(&self, d: &mut Dib, color: u32) {
-        let (w, r) = (d.w as usize, self.r);
+        let r = self.r;
         if self.a.is_empty() {
             return;
         }
+        let (start, w) = (d.index(r.l, r.t), d.w as usize);
         let px = d.pixels_mut();
         for (i, row) in self.a.chunks_exact(r.w() as usize).enumerate() {
-            let out = &mut px[(r.t as usize + i) * w + r.l as usize..][..r.w() as usize];
+            let out = &mut px[start + i * w..][..r.w() as usize];
             for (o, a) in out.iter_mut().zip(row) {
                 if *a > 0 {
                     *o = mix(*o, color, *a as u32);
@@ -177,8 +178,7 @@ fn smooth(p: &[P]) -> Vec<P> {
 /// they change fully, because soft edges would let the original through.
 fn mosaic(d: &mut Dib, shot: &Dib, area: &R, block: i32, mask: Option<&Mask>) {
     let all = shot.bounds();
-    let (w, src) = (shot.w as usize, shot.pixels());
-    let px = d.pixels_mut();
+    let src = shot.pixels();
     for by in area.t.div_euclid(block)..=(area.b - 1).div_euclid(block) {
         for bx in area.l.div_euclid(block)..=(area.r - 1).div_euclid(block) {
             let cell = R::new(bx * block, by * block, (bx + 1) * block, (by + 1) * block).intersect(&all);
@@ -189,7 +189,7 @@ fn mosaic(d: &mut Dib, shot: &Dib, area: &R, block: i32, mask: Option<&Mask>) {
             }
             let mut sum = [0u32; 3];
             for y in cell.t..cell.b {
-                for p in &src[y as usize * w + cell.l as usize..][..cell.w() as usize] {
+                for p in &src[shot.index(cell.l, y)..][..cell.w() as usize] {
                     sum[0] += p >> 16 & 0xFF;
                     sum[1] += p >> 8 & 0xFF;
                     sum[2] += p & 0xFF;
@@ -198,7 +198,8 @@ fn mosaic(d: &mut Dib, shot: &Dib, area: &R, block: i32, mask: Option<&Mask>) {
             let n = (cell.w() * cell.h()).max(1) as u32;
             let c = (sum[0] / n) << 16 | (sum[1] / n) << 8 | sum[2] / n;
             for y in out.t..out.b {
-                let row = &mut px[y as usize * w + out.l as usize..][..out.w() as usize];
+                let at = d.index(out.l, y);
+                let row = &mut d.pixels_mut()[at..][..out.w() as usize];
                 match mask {
                     None => row.fill(c),
                     Some(m) => {
@@ -433,6 +434,21 @@ mod tests {
                 }
             }
             assert!(changed > 20, "{:?} drew nothing", s.kind);
+        }
+    }
+
+    /// A copy of only part of the picture shows the same as the whole one.
+    #[test]
+    fn partial_copies_match() {
+        let (shot, shapes) = (noise(), everything());
+        let mut full = shot.crop(&shot.bounds()).unwrap();
+        shapes.iter().for_each(|s| s.draw(&mut full, &shot, &shot.bounds()));
+        for r in [R::new(0, 0, 64, 64), R::new(31, 17, 158, 131), R::new(90, 60, 200, 160)] {
+            let mut part = Dib::part(&r).unwrap();
+            unsafe { crate::gdi::blit(part.dc, &r, &shot, r.l, r.t) };
+            shapes.iter().for_each(|s| s.draw(&mut part, &shot, &r));
+            let same = (r.t..r.b).all(|y| (r.l..r.r).all(|x| part.get(x, y) == full.get(x, y)));
+            assert!(same, "{r:?}");
         }
     }
 
